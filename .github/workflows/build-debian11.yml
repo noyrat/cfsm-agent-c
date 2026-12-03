@@ -1,0 +1,104 @@
+name: build-release
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  glibc-debian11:
+    name: glibc (Debian 11)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Build in Debian 11 container
+        run: |
+          docker run --rm -v "$PWD":/src -w /src debian:11 sh -ec '
+            apt-get update
+            DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+              build-essential ca-certificates
+            rm -rf /var/lib/apt/lists/*
+            make clean
+            make dynamic
+            ./cf-probe help
+          '
+
+      - name: Package glibc artifact
+        run: |
+          mkdir -p dist/glibc
+          cp cf-probe dist/glibc/cf-probe
+          cp LICENSE NOTICE README.md dist/glibc/
+          tar -C dist/glibc -czf cfsm-agent-c-debian11-glibc.tar.gz \
+            cf-probe LICENSE NOTICE README.md
+
+      - name: Upload glibc artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: cfsm-agent-c-debian11-glibc
+          path: cfsm-agent-c-debian11-glibc.tar.gz
+          if-no-files-found: error
+
+  musl-alpine:
+    name: musl (Alpine)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Build in Alpine container
+        run: |
+          docker run --rm -v "$PWD":/src -w /src alpine:3.20 sh -ec '
+            apk add --no-cache build-base musl-dev
+            make clean
+            make musl MUSL_CC=cc
+            ./cf-probe-musl help
+          '
+
+      - name: Package musl artifact
+        run: |
+          mkdir -p dist/musl
+          cp cf-probe-musl dist/musl/cf-probe
+          cp LICENSE NOTICE README.md dist/musl/
+          tar -C dist/musl -czf cfsm-agent-c-alpine-musl.tar.gz \
+            cf-probe LICENSE NOTICE README.md
+
+      - name: Upload musl artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: cfsm-agent-c-alpine-musl
+          path: cfsm-agent-c-alpine-musl.tar.gz
+          if-no-files-found: error
+
+  release:
+    name: GitHub Release
+    needs: [glibc-debian11, musl-alpine]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Generate checksums
+        run: |
+          cd dist
+          sha256sum *.tar.gz > SHA256SUMS
+          cat SHA256SUMS
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: |
+            dist/*.tar.gz
+            dist/SHA256SUMS

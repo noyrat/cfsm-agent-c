@@ -2,13 +2,19 @@
 
 `cfsm-agent` 的轻量 C 重写版，面向 Linux x86_64/arm64。目标是把常驻进程 RSS 控制在 1 MiB 左右，同时保持原 Go 版本的核心上报协议兼容。
 
+仓库地址：https://github.com/noyrat/cfsm-agent-c.git
+
+构建时 `make` 会先编译 `bearssl/` 下的内嵌 BearSSL 静态库；`make musl` 使用 musl-gcc 额外构建 `bearssl/build-musl/libbearssl.a`。设置 `CFSM_INSECURE_TLS=1` 时回退到 `openssl s_client` 子进程，仅供排障。
+
+`.github/workflows/build-debian11.yml` 在 Debian 11 容器中构建 glibc 动态版、在 Alpine 容器中构建 musl 静态版，上传构建产物；推送 `v*` 标签时创建 GitHub Release 并附带 SHA256 校验和。
+
 ## 参考基线
 
 本 C 版协议兼容实现基于以下 Go 版 `cfsm-agent` 仓库状态：
 
 | 项目 | 值 |
 |---|---|
-| 源仓库 | `/workspace/cfsm-agent` |
+| 源项目 | Go 版 `cfsm-agent`（上游路径以实际部署为准） |
 | 分支 | `main` |
 | Git commit | `4645cca395a96061e1a979c970507fce12053123` |
 | 短版本号 | `4645cca` |
@@ -22,12 +28,16 @@
 
 ## 设计取舍
 
-- 单进程、单线程 `poll()` 事件循环，固定大小缓冲区，不使用 Go runtime、gopsutil、pro-bing、WebSocket/TLS 库。
-- 指标直接读取 `/proc`，JSON 手工拼接，不依赖 cJSON/jansson。
+- 单进程、单线程 `poll()` 事件循环，固定大小缓冲区，不使用 Go runtime、gopsutil、pro-bing 库；WebSocket 帧自行解析，TLS 由内嵌 BearSSL 0.6 承载（MIT）。
+- 指标直接读取 `/proc`，GPU 与 ICMP 探测按需调用外部命令/原始套接字，JSON 手工拼接，不依赖 cJSON/jansson。
 - HTTPS/WSS 通过 `openssl s_client` 子进程承载 TLS；主进程不链接 OpenSSL，因此主进程 RSS 很小。子进程仅在 TLS 连接存在期间运行。
 - 支持 `http`、`https`、`ws`、`wss` 四种 URL scheme。
-- 保留核心协议：自动发现、POST 上报、WSS 上报/配置/ack、动态配置、流量统计、TCP 探测、公网 IP、上报熔断与退避。
-- 暂不支持：Windows/macOS/FreeBSD、systemd/openrc/procd/launchd 全套安装器、自动更新、ICMP 探测、GPU 采集、磁盘 IO 精细去重、命名实例的复杂迁移。
+- 保留核心协议：自动发现、POST 上报、WSS 上报/配置/ack、动态配置、流量统计、TCP/ICMP 探测、公网 IP、上报熔断与退避。
+- GPU 采集通过 `nvidia-smi`（详情查询失败时回退简短查询）或 `rocm-smi` 获取，字段与 Go 版一致；命令不存在时 `gpu_info` 仍为 `null`。
+- `ping_mode=icmp` 使用 ICMP Echo：优先原始套接字（需 root/CAP_NET_RAW），非特权环境回退到 Linux ping socket（`net.ipv4.ping_group_range` 允许时）；不可用时按探测失败处理。
+- 时间校准基于单调时钟和 Worker 响应 `Date` 头，回溯校正 `samples[].ts` 与 `metrics.boot_time`；公网 IP 按 IPv4/IPv6 分别做多源回退。
+- 磁盘容量按完整 `f_fsid` 去重，ZFS 按 pool 合并，overlay 视图与真实块设备去重；磁盘 IO 按同一组块设备指纹聚合，设备变化时清零重采。高频样本最多保留 300 个。
+- 暂不支持：Windows/macOS/FreeBSD、systemd/openrc/procd/launchd 全套安装器、自动更新、命名实例的复杂迁移。
 
 ## 构建
 

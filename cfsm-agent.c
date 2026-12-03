@@ -10,6 +10,7 @@
 #include <fcntl.h>
 #include <fnmatch.h>
 #include <inttypes.h>
+#include <limits.h>
 #include <math.h>
 #include <netdb.h>
 #include <netinet/in.h>
@@ -23,6 +24,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <sys/file.h>
 #include <sys/random.h>
 #include <sys/socket.h>
@@ -36,14 +38,19 @@
 #include <time.h>
 #include <unistd.h>
 
+#include "bearssl.h"
+
 #define AGENT_VERSION "0.1.0"
 #define CONFIG_SCHEMA "7"
 #define WS_GUID "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 
 #define MAX_NODES 4
-#define MAX_SAMPLES 64
+#define MAX_SAMPLES 300
 #define MAX_PROBE_HISTORY 6
-#define PAYLOAD_CAP 24576
+#define MAX_DISK_DEVICES 64
+#define MAX_MOUNT_ENTRIES 128
+#define GPU_INFO_CAP 2048
+#define PAYLOAD_CAP 65536
 #define HTTP_HEADER_CAP 8192
 #define HTTP_BODY_CAP 2048
 #define WS_RX_CAP 8192
@@ -54,7 +61,12 @@
 #define WSS_MIN_INTERVAL_SEC 1
 #define WSS_MAX_INTERVAL_SEC 5
 #define PROBE_INTERVAL_SEC 20
+#define ICMP_TIMEOUT_MS 1500
+#define TCP_PROBE_TIMEOUT_MS 1500
 #define IP_INTERVAL_SEC 600
+#define IP_LOOKUP_TIMEOUT_SEC 8
+#define IP_ATTEMPT_TIMEOUT_SEC 3
+#define IP_WORKER_TIMEOUT_SEC 3
 #define NET_TICK_SEC 5
 #define HTTP_TIMEOUT_SEC 8
 #define WSS_HANDSHAKE_TIMEOUT_SEC 10
@@ -68,6 +80,7 @@
 
 static volatile sig_atomic_t g_stop = 0;
 static int g_debug = 0;
+static int g_ip_family = AF_UNSPEC;
 
 static void on_signal(int sig) { (void)sig; g_stop = 1; }
 
@@ -109,10 +122,18 @@ typedef struct {
 } paths_t;
 
 typedef struct {
+    br_ssl_client_context sc;
+    br_x509_minimal_context xc;
+    br_sslio_context io;
+    unsigned char buf[BR_SSL_BUFSIZE_BIDI];
+} tls_ctx_t;
+
+typedef struct {
     int fd_in;
     int fd_out;
     int pid;
     int tls;
+    tls_ctx_t *tls_ctx;
     char host[256];
     int port;
 } conn_t;
@@ -143,6 +164,11 @@ typedef struct {
     char arch[32];
     char kernel[128];
     char cpu_info[256];
+    char gpu_info[GPU_INFO_CAP];
+    unsigned int disk_major[MAX_DISK_DEVICES];
+    unsigned int disk_minor[MAX_DISK_DEVICES];
+    int disk_device_count;
+    char disk_fingerprint[512];
     int cores;
     int processes;
     int tcp_conn;
@@ -186,13 +212,14 @@ typedef struct {
 
 typedef struct {
     long long ts;
+    long long mono;
     char cpu[32], ram_total[32], ram_used[32], swap_total[32], swap_used[32];
     char net_in_speed[32], net_out_speed[32];
 } sample_t;
 
 typedef struct {
     int valid;
-    long long anchor_ms;
+    long long anchor_mono_ms;
     long long accurate_at_anchor_ms;
     long long round_trip_ms;
 } cal_clock_t;
@@ -207,6 +234,7 @@ typedef struct {
     long long pause_until_ms;
     int backoff_sec;
     long long last_config_ms;
+    long long last_frame_ms;
     char rxbuf[WS_RX_CAP];
     size_t rxlen;
     char frag[WS_MSG_CAP];
@@ -238,6 +266,7 @@ typedef struct {
     long long prev_disk_ms;
     uint64_t prev_disk_read, prev_disk_write, prev_disk_read_ops, prev_disk_write_ops;
     uint64_t prev_disk_read_time, prev_disk_write_time, prev_disk_io_ticks;
+    char prev_disk_fingerprint[512];
     int prev_disk_valid;
 
     uint64_t prev_cpu_total, prev_cpu_idle;
@@ -383,6 +412,145 @@ static void json_escape(buf_t *b, const char *s) {
 static void json_str_field(buf_t *b, const char *key, const char *value) {
     buf_add(b, "\""); buf_add(b, "%s", key); buf_add(b, "\":");
     json_escape(b, value);
+}
+
+typedef struct {
+    char data[GPU_INFO_CAP];
+    size_t len;
+} gpu_buf_t;
+
+static void gpu_add(gpu_buf_t *b, const char *fmt, ...) {
+    size_t cap = GPU_INFO_CAP - 2;
+    if (b->len >= cap - 1) return;
+    va_list ap;
+    va_start(ap, fmt);
+    size_t room = cap - b->len;
+    int n = vsnprintf(b->data + b->len, room, fmt, ap);
+    va_end(ap);
+    if (n < 0) return;
+    if ((size_t)n >= room) b->len = cap - 1;
+    else b->len += (size_t)n;
+    b->data[b->len] = '\0';
+}
+
+static void gpu_json_str(gpu_buf_t *b, const char *s) {
+    if (!s) { gpu_add(b, "null"); return; }
+    gpu_add(b, "\"");
+    for (const unsigned char *p = (const unsigned char *)s; *p; p++) {
+        switch (*p) {
+            case '"': gpu_add(b, "\\\""); break;
+            case '\\': gpu_add(b, "\\\\"); break;
+            case '\n': gpu_add(b, "\\n"); break;
+            case '\r': gpu_add(b, "\\r"); break;
+            case '\t': gpu_add(b, "\\t"); break;
+            default:
+                if (*p < 0x20) gpu_add(b, "\\u%04x", *p);
+                else gpu_add(b, "%c", *p);
+        }
+    }
+    gpu_add(b, "\"");
+}
+
+static int gpu_num(const char *raw, double *out) {
+    char tmp[80];
+    xstrlcpy(tmp, xtrim((char *)raw), sizeof(tmp));
+    size_t n = strlen(tmp);
+    if (n >= 2 && tmp[0] == '[' && tmp[n - 1] == ']') {
+        tmp[n - 1] = '\0';
+        memmove(tmp, tmp + 1, strlen(tmp));
+    }
+    if (!*tmp || !strcasecmp(tmp, "N/A") || !strcasecmp(tmp, "NOT SUPPORTED")) return 0;
+    char *end = NULL;
+    double v = strtod(tmp, &end);
+    if (end == tmp) return 0;
+    while (*end && isspace((unsigned char)*end)) end++;
+    if (*end) return 0;
+    *out = v;
+    return 1;
+}
+
+static int gpu_split_csv(char *s, char **parts, int max) {
+    int n = 0;
+    if (max < 1) return 0;
+    parts[n++] = s;
+    for (char *p = s; *p; p++) {
+        if (*p == ',') {
+            *p = '\0';
+            if (n < max) parts[n++] = p + 1;
+        }
+    }
+    return n;
+}
+
+static void gpu_append_name(char *dst, size_t cap, char *part) {
+    size_t used = strlen(dst);
+    if (used + 1 >= cap) return;
+    if (used) dst[used++] = ',';
+    xstrlcpy(dst + used, part, cap - used);
+}
+
+static void gpu_append_row(char *line, int tail, gpu_buf_t *b, int *count) {
+    char *parts[32];
+    int n = gpu_split_csv(line, parts, 32);
+    if (tail < 1 || n < tail + 2) return;
+    char id[64] = "", name[256] = "";
+    xstrlcpy(id, xtrim(parts[0]), sizeof(id));
+    for (int i = 1; i < n - tail; i++) gpu_append_name(name, sizeof(name), parts[i]);
+    char *trimmed_name = xtrim(name);
+    if (trimmed_name != name) memmove(name, trimmed_name, strlen(trimmed_name) + 1);
+    double v[5] = {0, 0, 0, 0, 0};
+    int have[5] = {0, 0, 0, 0, 0};
+    for (int i = 0; i < tail && i < 5; i++) have[i] = gpu_num(parts[n - tail + i], &v[i]);
+    if (*count == 0) gpu_add(b, "[");
+    else gpu_add(b, ",");
+    gpu_add(b, "{\"name\":");
+    gpu_json_str(b, name);
+    gpu_add(b, ",\"info\":");
+    if (have[0]) gpu_add(b, "%.15g", v[0]); else gpu_add(b, "null");
+    gpu_add(b, ",\"id\":");
+    gpu_json_str(b, id);
+    if (tail >= 5) {
+        static const char *keys[4] = {"mem_used", "mem_total", "sm_clock", "power"};
+        for (int i = 1; i <= 4; i++) if (have[i]) gpu_add(b, ",\"%s\":%.15g", keys[i - 1], v[i]);
+    }
+    gpu_add(b, "}");
+    (*count)++;
+}
+
+static void collect_gpu(char *out, size_t cap) {
+    *out = '\0';
+    gpu_buf_t b;
+    b.len = 0;
+    b.data[0] = '\0';
+    static const char *queries[2] = {
+        "nvidia-smi --query-gpu=index,name,utilization.gpu,memory.used,memory.total,clocks.sm,power.draw --format=csv,noheader,nounits 2>/dev/null",
+        "nvidia-smi --query-gpu=index,name,utilization.gpu --format=csv,noheader,nounits 2>/dev/null"
+    };
+    for (int q = 0; q < 2 && b.len == 0; q++) {
+        FILE *fp = popen(queries[q], "r");
+        if (!fp) continue;
+        char line[1024];
+        int count = 0;
+        while (fgets(line, sizeof(line), fp)) {
+            char *p = xtrim(line);
+            if (*p) gpu_append_row(p, q == 0 ? 5 : 1, &b, &count);
+        }
+        pclose(fp);
+        if (count && b.len + 1 < GPU_INFO_CAP) {
+            b.data[b.len++] = ']';
+            b.data[b.len] = '\0';
+        } else if (!count) { b.len = 0; b.data[0] = '\0'; }
+    }
+    if (!b.len) {
+        FILE *fp = popen("rocm-smi --showproductname --showuse 2>/dev/null", "r");
+        if (fp) {
+            char line[256];
+            if (fgets(line, sizeof(line), fp) && *xtrim(line))
+                gpu_add(&b, "[{\"name\":\"AMD ROCm GPU\",\"info\":0,\"id\":\"0\"}]");
+            pclose(fp);
+        }
+    }
+    if (b.len) xstrlcpy(out, b.data, cap);
 }
 
 static void random_bytes(void *out, size_t n) {
@@ -608,6 +776,11 @@ static int parse_url(const char *raw, url_t *u) {
 
 static void close_conn(conn_t *c) {
     if (!c) return;
+    if (c->tls_ctx) {
+        br_sslio_close(&c->tls_ctx->io);
+        free(c->tls_ctx);
+        c->tls_ctx = NULL;
+    }
     if (c->pid > 0) {
         int st = 0;
         if (waitpid(c->pid, &st, WNOHANG) == 0) {
@@ -624,7 +797,7 @@ static void close_conn(conn_t *c) {
 static int conn_connect_tcp(const char *host, int port, int timeout_sec) {
     struct addrinfo hints, *res = NULL, *cur;
     memset(&hints, 0, sizeof(hints));
-    hints.ai_family = AF_UNSPEC;
+    hints.ai_family = g_ip_family;
     hints.ai_socktype = SOCK_STREAM;
     char portstr[16];
     snprintf(portstr, sizeof(portstr), "%d", port);
@@ -656,7 +829,150 @@ static int conn_connect_tcp(const char *host, int port, int timeout_sec) {
     return fd;
 }
 
-static int conn_open(conn_t *c, const url_t *u, int timeout_sec) {
+typedef struct {
+    unsigned char *data;
+    size_t len, cap;
+} ca_blob_t;
+
+static br_x509_trust_anchor *g_tas;
+static size_t g_ntas;
+
+static void ca_blob_append(void *ctx, const void *buf, size_t len) {
+    ca_blob_t *b = ctx;
+    if (b->len + len > b->cap) {
+        size_t cap = b->cap ? b->cap : 256;
+        while (cap < b->len + len) cap *= 2;
+        unsigned char *p = realloc(b->data, cap);
+        if (!p) return;
+        b->data = p;
+        b->cap = cap;
+    }
+    memcpy(b->data + b->len, buf, len);
+    b->len += len;
+}
+
+static unsigned char *ca_dup(const unsigned char *src, size_t len) {
+    unsigned char *p = malloc(len);
+    if (p) memcpy(p, src, len);
+    return p;
+}
+
+static void add_trust_anchor(const unsigned char *der, size_t len) {
+    br_x509_decoder_context dc;
+    ca_blob_t dn = {0};
+    br_x509_decoder_init(&dc, ca_blob_append, &dn);
+    br_x509_decoder_push(&dc, der, len);
+    br_x509_pkey *pk = br_x509_decoder_get_pkey(&dc);
+    if (!pk) { free(dn.data); return; }
+    br_x509_trust_anchor ta;
+    memset(&ta, 0, sizeof(ta));
+    ta.dn.data = dn.data;
+    ta.dn.len = dn.len;
+    ta.flags = br_x509_decoder_isCA(&dc) ? BR_X509_TA_CA : 0;
+    if (pk->key_type == BR_KEYTYPE_RSA) {
+        ta.pkey.key_type = BR_KEYTYPE_RSA;
+        ta.pkey.key.rsa.n = ca_dup(pk->key.rsa.n, pk->key.rsa.nlen);
+        ta.pkey.key.rsa.nlen = pk->key.rsa.nlen;
+        ta.pkey.key.rsa.e = ca_dup(pk->key.rsa.e, pk->key.rsa.elen);
+        ta.pkey.key.rsa.elen = pk->key.rsa.elen;
+        if (!ta.pkey.key.rsa.n || !ta.pkey.key.rsa.e) goto fail;
+    } else if (pk->key_type == BR_KEYTYPE_EC) {
+        ta.pkey.key_type = BR_KEYTYPE_EC;
+        ta.pkey.key.ec.curve = pk->key.ec.curve;
+        ta.pkey.key.ec.q = ca_dup(pk->key.ec.q, pk->key.ec.qlen);
+        ta.pkey.key.ec.qlen = pk->key.ec.qlen;
+        if (!ta.pkey.key.ec.q) goto fail;
+    } else goto fail;
+    br_x509_trust_anchor *p = realloc(g_tas, (g_ntas + 1) * sizeof(*g_tas));
+    if (!p) goto fail;
+    g_tas = p;
+    g_tas[g_ntas++] = ta;
+    return;
+fail:
+    if (ta.pkey.key_type == BR_KEYTYPE_RSA) {
+        free(ta.pkey.key.rsa.n);
+        free(ta.pkey.key.rsa.e);
+    } else if (ta.pkey.key_type == BR_KEYTYPE_EC) free(ta.pkey.key.ec.q);
+    free(ta.dn.data);
+}
+
+static int load_trust_anchors(void) {
+    if (g_tas) return g_ntas > 0;
+    static const char *paths[] = {
+        "/etc/ssl/certs/ca-certificates.crt",
+        "/etc/ssl/cert.pem",
+        "/etc/pki/tls/certs/ca-bundle.crt"
+    };
+    FILE *f = NULL;
+    char *data = NULL;
+    size_t len = 0;
+    for (size_t i = 0; i < sizeof(paths) / sizeof(paths[0]); i++) {
+        f = fopen(paths[i], "rb");
+        if (f) break;
+    }
+    if (!f) return 0;
+    if (fseek(f, 0, SEEK_END) == 0) {
+        long n = ftell(f);
+        if (n > 0) {
+            rewind(f);
+            data = malloc((size_t)n + 1);
+            if (data) len = fread(data, 1, (size_t)n, f);
+        }
+    }
+    fclose(f);
+    if (!data || !len) { free(data); return 0; }
+    br_pem_decoder_context pc;
+    br_pem_decoder_init(&pc);
+    ca_blob_t cert = {0};
+    int in_cert = 0;
+    const unsigned char *p = (const unsigned char *)data;
+    size_t left = len;
+    while (left > 0) {
+        size_t used = br_pem_decoder_push(&pc, p, left);
+        p += used;
+        left -= used;
+        int ev = br_pem_decoder_event(&pc);
+        if (ev == BR_PEM_BEGIN_OBJ) {
+            const char *name = br_pem_decoder_name(&pc);
+            in_cert = !strcmp(name, "CERTIFICATE") || !strcmp(name, "X509 CERTIFICATE");
+            cert.len = 0;
+            br_pem_decoder_setdest(&pc, in_cert ? ca_blob_append : NULL, in_cert ? &cert : NULL);
+        } else if (ev == BR_PEM_END_OBJ) {
+            if (in_cert && cert.len) add_trust_anchor(cert.data, cert.len);
+            cert.len = 0;
+            in_cert = 0;
+        } else if (ev == BR_PEM_ERROR) {
+            break;
+        }
+    }
+    free(cert.data);
+    free(data);
+    return g_ntas > 0;
+}
+
+static int bearssl_low_read(void *ctx, unsigned char *buf, size_t len) {
+    int fd = *(int *)ctx;
+    while (len > 0) {
+        ssize_t n = read(fd, buf, len);
+        if (n > 0) return (int)n;
+        if (n < 0 && errno == EINTR) continue;
+        return -1;
+    }
+    return 0;
+}
+
+static int bearssl_low_write(void *ctx, const unsigned char *buf, size_t len) {
+    int fd = *(int *)ctx;
+    while (len > 0) {
+        ssize_t n = write(fd, buf, len);
+        if (n > 0) return (int)n;
+        if (n < 0 && errno == EINTR) continue;
+        return -1;
+    }
+    return 0;
+}
+
+static int conn_open_openssl(conn_t *c, const url_t *u, int timeout_sec) {
     memset(c, 0, sizeof(*c));
     c->fd_in = c->fd_out = -1;
     xstrlcpy(c->host, u->host, sizeof(c->host));
@@ -684,13 +1000,25 @@ static int conn_open(conn_t *c, const url_t *u, int timeout_sec) {
         close(in[0]); close(in[1]); close(out[0]); close(out[1]);
         char hostport[320];
         snprintf(hostport, sizeof(hostport), "%s:%d", u->host, u->port);
-        if (getenv("CFSM_INSECURE_TLS")) {
-            execlp("openssl", "openssl", "s_client", "-quiet", "-ign_eof", "-connect", hostport,
-                   "-servername", u->host, NULL);
-        } else {
-            execlp("openssl", "openssl", "s_client", "-quiet", "-ign_eof", "-connect", hostport,
-                   "-servername", u->host, "-verify_return_error", "-verify_hostname", u->host, NULL);
+        char *ov[16];
+        int oi = 0;
+        ov[oi++] = (char *)"openssl";
+        ov[oi++] = (char *)"s_client";
+        ov[oi++] = (char *)"-quiet";
+        ov[oi++] = (char *)"-ign_eof";
+        if (g_ip_family == AF_INET) ov[oi++] = (char *)"-4";
+        else if (g_ip_family == AF_INET6) ov[oi++] = (char *)"-6";
+        ov[oi++] = (char *)"-connect";
+        ov[oi++] = hostport;
+        ov[oi++] = (char *)"-servername";
+        ov[oi++] = (char *)u->host;
+        if (!getenv("CFSM_INSECURE_TLS")) {
+            ov[oi++] = (char *)"-verify_return_error";
+            ov[oi++] = (char *)"-verify_hostname";
+            ov[oi++] = (char *)u->host;
         }
+        ov[oi] = NULL;
+        execvp("openssl", ov);
         _exit(127);
     }
     close(in[0]); close(out[1]);
@@ -702,7 +1030,48 @@ static int conn_open(conn_t *c, const url_t *u, int timeout_sec) {
     return 0;
 }
 
+static int conn_open(conn_t *c, const url_t *u, int timeout_sec) {
+    memset(c, 0, sizeof(*c));
+    c->fd_in = c->fd_out = -1;
+    xstrlcpy(c->host, u->host, sizeof(c->host));
+    c->port = u->port;
+    c->tls = (strcmp(u->scheme, "https") == 0 || strcmp(u->scheme, "wss") == 0);
+    if (!c->tls) {
+        int fd = conn_connect_tcp(u->host, u->port, timeout_sec);
+        if (fd < 0) return -1;
+        c->fd_in = c->fd_out = fd;
+        return 0;
+    }
+    if (getenv("CFSM_INSECURE_TLS")) return conn_open_openssl(c, u, timeout_sec);
+    if (!load_trust_anchors()) {
+        log_debug("no CA trust anchors found");
+        return -1;
+    }
+    int fd = conn_connect_tcp(u->host, u->port, timeout_sec);
+    if (fd < 0) return -1;
+    c->fd_in = c->fd_out = fd;
+    tls_ctx_t *t = calloc(1, sizeof(*t));
+    if (!t) { close(fd); c->fd_in = c->fd_out = -1; return -1; }
+    c->tls_ctx = t;
+    br_ssl_client_init_full(&t->sc, &t->xc, g_tas, g_ntas);
+    br_ssl_engine_set_versions(&t->sc.eng, BR_TLS12, BR_TLS12);
+    br_ssl_engine_set_buffer(&t->sc.eng, t->buf, sizeof(t->buf), 1);
+    br_ssl_client_reset(&t->sc, u->host, 0);
+    br_sslio_init(&t->io, &t->sc.eng, bearssl_low_read, &c->fd_in, bearssl_low_write, &c->fd_in);
+    struct timeval tv;
+    tv.tv_sec = timeout_sec;
+    tv.tv_usec = 0;
+    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    tv.tv_sec = 8;
+    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+    return 0;
+}
+
 static int conn_write_all(conn_t *c, const char *data, size_t len) {
+    if (c->tls_ctx) {
+        if (br_sslio_write_all(&c->tls_ctx->io, data, len) < 0) return -1;
+        return br_sslio_flush(&c->tls_ctx->io);
+    }
     size_t off = 0;
     while (off < len) {
         struct pollfd pfd = { c->fd_in, POLLOUT, 0 };
@@ -720,6 +1089,7 @@ static int conn_write_all(conn_t *c, const char *data, size_t len) {
 }
 
 static void conn_shutdown_input(conn_t *c) {
+    if (c->tls_ctx) return;
     if (c->fd_in < 0) return;
     shutdown(c->fd_in, SHUT_WR);
     if (c->fd_in != c->fd_out) { close(c->fd_in); c->fd_in = -1; }
@@ -727,6 +1097,15 @@ static void conn_shutdown_input(conn_t *c) {
 
 static int conn_read_some(conn_t *c, char *buf, size_t cap, int timeout_ms) {
     if (c->fd_out < 0) return -1;
+    if (c->tls_ctx) {
+        if (timeout_ms <= 0) return 0;
+        struct timeval tv;
+        tv.tv_sec = timeout_ms / 1000;
+        tv.tv_usec = (timeout_ms % 1000) * 1000;
+        setsockopt(c->fd_in, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+        int n = br_sslio_read(&c->tls_ctx->io, buf, cap);
+        return n < 0 ? -1 : n;
+    }
     struct pollfd pfd = { c->fd_out, POLLIN, 0 };
     int rc = poll(&pfd, 1, timeout_ms);
     if (rc < 0 && errno == EINTR) return -2;
@@ -864,10 +1243,36 @@ static int json_get_str(const char *json, const char *key, char *out, size_t out
     return *p == '"';
 }
 
+static int json_get_obj(const char *json, const char *key, char *out, size_t outsz) {
+    const char *p = json_value_ptr(json, key);
+    if (!p || *p != '{' || !outsz) return 0;
+    int depth = 0, in_string = 0, escaped = 0;
+    size_t o = 0;
+    for (const char *q = p; *q; q++) {
+        char c = *q;
+        if (o + 1 >= outsz) { out[o] = '\0'; return 0; }
+        out[o++] = c;
+        if (in_string) {
+            if (escaped) escaped = 0;
+            else if (c == '\\') escaped = 1;
+            else if (c == '"') in_string = 0;
+            continue;
+        }
+        if (c == '"') in_string = 1;
+        else if (c == '{') depth++;
+        else if (c == '}') {
+            depth--;
+            if (depth == 0) { out[o] = '\0'; return 1; }
+        }
+    }
+    out[0] = '\0';
+    return 0;
+}
+
 static long long json_get_int(const char *json, const char *key, long long def) {
     const char *p = json_value_ptr(json, key);
     if (!p) return def;
-    return parse_ll(p, def);
+    return parse_ll_prefix(p, def);
 }
 
 static int json_get_bool(const char *json, const char *key, int def) {
@@ -1340,6 +1745,182 @@ static int count_conn(const char *name) {
     return n;
 }
 
+static void unescape_mount_point(char *s) {
+    static const char from[4][5] = { "\\040", "\\011", "\\012", "\\134" };
+    static const char to[4] = { ' ', '\t', '\n', '\\' };
+    for (int i = 0; i < 4; i++) {
+        char *p = s;
+        while ((p = strstr(p, from[i])) != NULL) {
+            *p = to[i];
+            memmove(p + 1, p + 4, strlen(p + 4) + 1);
+        }
+    }
+}
+
+static void lower_str(char *dst, size_t cap, const char *src) {
+    size_t n = strlen(src);
+    if (n >= cap) n = cap - 1;
+    for (size_t i = 0; i < n; i++) dst[i] = (char)tolower((unsigned char)src[i]);
+    dst[n] = '\0';
+}
+
+static int include_mount(const char *dev, const char *mp, const char *type, const char *opts) {
+    if (!strcmp(mp, "/")) return 1;
+    char mp_l[512], type_l[64], opts_l[512], dev_l[256];
+    lower_str(mp_l, sizeof(mp_l), mp);
+    lower_str(type_l, sizeof(type_l), type);
+    lower_str(opts_l, sizeof(opts_l), opts);
+    lower_str(dev_l, sizeof(dev_l), dev);
+    static const char *prefixes[] = {
+        "/tmp", "/var/tmp", "/dev", "/run", "/var/lib/containers", "/var/lib/docker",
+        "/proc", "/sys", "/sys/fs/cgroup", "/etc/resolv.conf", "/etc/host", "/nix/store"
+    };
+    for (size_t i = 0; i < sizeof(prefixes) / sizeof(prefixes[0]); i++) {
+        if (!strcmp(mp_l, prefixes[i]) || !strncmp(mp_l, prefixes[i], strlen(prefixes[i]))) return 0;
+    }
+    if (!strcmp(type_l, "autofs") && strncmp(dev_l, "/dev/", 5)) return 0;
+    if (!strcmp(type_l, "fuseblk")) return 1;
+    static const char *excluded[] = {
+        "trimafs", "tmpfs", "devtmpfs", "udev", "nfs", "cifs", "smb", "vboxsf", "9p",
+        "fuse", "overlay", "proc", "devpts", "sysfs", "cgroup", "mqueue", "hugetlbfs",
+        "debugfs", "binfmt_misc", "securityfs"
+    };
+    for (size_t i = 0; i < sizeof(excluded) / sizeof(excluded[0]); i++) {
+        if (!strncmp(type_l, excluded[i], strlen(excluded[i]))) return 0;
+    }
+    if (strstr(opts_l, "remote") || strstr(opts_l, "network")) return 0;
+    if (!strncmp(dev_l, "/dev/loop", 9)) return 0;
+    return 1;
+}
+
+static void dev_major_minor(uint64_t dev, unsigned int *major, unsigned int *minor) {
+    uint64_t ma = (dev & 0x00000000000fff00ULL) >> 8;
+    ma |= (dev & 0xfffff00000000000ULL) >> 32;
+    uint64_t mi = dev & 0x00000000000000ffULL;
+    mi |= (dev & 0x00000ffffff00000ULL) >> 12;
+    *major = (unsigned int)ma;
+    *minor = (unsigned int)mi;
+}
+
+typedef struct {
+    char key[256];
+    char source[256];
+    uint64_t total_kb, used_kb;
+    unsigned int major, minor;
+    int real_device;
+    int overlay_view;
+} disk_entry_t;
+
+static int distinct_disk_sources(const char *a, const char *b) {
+    return !strncmp(a, "/dev/", 5) && !strncmp(b, "/dev/", 5) && strcmp(a, b);
+}
+
+static int disk_entry_preferred(const disk_entry_t *e, const disk_entry_t *old) {
+    if (e->total_kb != old->total_kb) return e->total_kb > old->total_kb;
+    return e->major != 0 && old->major == 0;
+}
+
+static void disk_entry_from_mount(const char *dev, const char *mp, const char *type,
+                                  const struct statfs *st, disk_entry_t *e) {
+    memset(e, 0, sizeof(*e));
+    xstrlcpy(e->source, dev, sizeof(e->source));
+    e->total_kb = (uint64_t)st->f_blocks * (uint64_t)st->f_bsize / 1024;
+    e->used_kb = ((uint64_t)st->f_blocks - (uint64_t)st->f_bfree) * (uint64_t)st->f_bsize / 1024;
+    e->overlay_view = !strncmp(type, "overlay", 7);
+    char pool[256] = "";
+    if (!strcasecmp(type, "zfs")) {
+        xstrlcpy(pool, dev, sizeof(pool));
+        char *slash = strchr(pool, '/');
+        if (slash) *slash = '\0';
+    }
+    struct stat dst;
+    if (!strncmp(dev, "/dev/", 5) && stat(dev, &dst) == 0 && dst.st_rdev != 0) {
+        dev_major_minor((uint64_t)dst.st_rdev, &e->major, &e->minor);
+        e->real_device = 1;
+    } else if (stat(mp, &dst) == 0 && dst.st_dev != 0) {
+        dev_major_minor((uint64_t)dst.st_dev, &e->major, &e->minor);
+        e->real_device = 1;
+    }
+    if (!strcasecmp(type, "zfs") && *pool) snprintf(e->key, sizeof(e->key), "zfs:%.240s", pool);
+    else if (st->f_fsid.__val[0] || st->f_fsid.__val[1])
+        snprintf(e->key, sizeof(e->key), "fsid:%lld:%lld", (long long)st->f_fsid.__val[0], (long long)st->f_fsid.__val[1]);
+    else xstrlcpy(e->key, *pool ? pool : dev, sizeof(e->key));
+}
+
+static int disk_id_cmp(const void *a, const void *b) {
+    return strcmp((const char *)a, (const char *)b);
+}
+
+static void collect_disk_usage(basic_t *b) {
+    disk_entry_t entries[MAX_MOUNT_ENTRIES];
+    int count = 0;
+    FILE *f = fopen("/proc/mounts", "rb");
+    if (f) {
+        char line[2048];
+        while (fgets(line, sizeof(line), f)) {
+            char dev[256] = "", mp[512] = "", type[64] = "", opts[512] = "";
+            if (sscanf(line, "%255s %511s %63s %511s", dev, mp, type, opts) < 3) continue;
+            unescape_mount_point(dev);
+            unescape_mount_point(mp);
+            if (!include_mount(dev, mp, type, opts)) continue;
+            struct statfs st;
+            if (statfs(mp, &st) != 0 || st.f_bsize <= 0 || st.f_blocks < st.f_bfree) continue;
+            disk_entry_t e;
+            disk_entry_from_mount(dev, mp, type, &st, &e);
+            int idx = -1;
+            for (int i = 0; i < count; i++) if (!strcmp(entries[i].key, e.key)) { idx = i; break; }
+            if (idx >= 0 && distinct_disk_sources(e.source, entries[idx].source)) {
+                xstrlcpy(e.key, e.source, sizeof(e.key));
+                idx = -1;
+                for (int i = 0; i < count; i++) if (!strcmp(entries[i].key, e.key)) { idx = i; break; }
+            }
+            if (idx >= 0) {
+                if (disk_entry_preferred(&e, &entries[idx])) entries[idx] = e;
+            } else if (count < MAX_MOUNT_ENTRIES) entries[count++] = e;
+        }
+        fclose(f);
+    }
+    uint64_t total_kb = 0, used_kb = 0;
+    char ids[MAX_MOUNT_ENTRIES][32];
+    int nid = 0;
+    for (int i = 0; i < count; i++) {
+        disk_entry_t *e = &entries[i];
+        if (e->overlay_view && e->real_device && e->major != 0) {
+            int duplicate = 0;
+            for (int j = 0; j < count; j++) {
+                disk_entry_t *r = &entries[j];
+                if (!r->overlay_view && r->real_device && r->major != 0 &&
+                    r->total_kb == e->total_kb && r->used_kb == e->used_kb) { duplicate = 1; break; }
+            }
+            if (duplicate) continue;
+        }
+        total_kb += e->total_kb;
+        used_kb += e->used_kb;
+        if (e->real_device && nid < MAX_MOUNT_ENTRIES && b->disk_device_count < MAX_DISK_DEVICES) {
+            char id[32];
+            snprintf(id, sizeof(id), "%u:%u", e->major, e->minor);
+            int seen = 0;
+            for (int j = 0; j < nid; j++) if (!strcmp(ids[j], id)) { seen = 1; break; }
+            if (!seen) {
+                xstrlcpy(ids[nid++], id, sizeof(ids[0]));
+                b->disk_major[b->disk_device_count] = e->major;
+                b->disk_minor[b->disk_device_count] = e->minor;
+                b->disk_device_count++;
+            }
+        }
+    }
+    qsort(ids, (size_t)nid, sizeof(ids[0]), disk_id_cmp);
+    b->disk_fingerprint[0] = '\0';
+    size_t fp = 0;
+    for (int i = 0; i < nid; i++) {
+        int n = snprintf(b->disk_fingerprint + fp, sizeof(b->disk_fingerprint) - fp, "%s%s", i ? "," : "", ids[i]);
+        if (n < 0 || (size_t)n >= sizeof(b->disk_fingerprint) - fp) break;
+        fp += (size_t)n;
+    }
+    b->disk_total = total_kb / 1024;
+    b->disk_used = used_kb / 1024;
+}
+
 static void collect_basic(basic_t *b) {
     memset(b, 0, sizeof(*b));
     read_meminfo(&b->mem_total, &b->mem_used, &b->swap_total, &b->swap_used);
@@ -1403,35 +1984,8 @@ static void collect_basic(basic_t *b) {
     b->tcp_conn = count_conn("tcp") + count_conn("tcp6");
     b->udp_conn = count_conn("udp") + count_conn("udp6");
 
-    uint64_t total_kb = 0, used_kb = 0;
-    struct statfs st;
-    static uint64_t seen_dev[64];
-    int nseen = 0;
-    f = fopen("/proc/mounts", "rb");
-    if (f) {
-        char line[1024];
-        while (fgets(line, sizeof(line), f)) {
-            char dev[256] = "", mp[512] = "", type[64] = "", opts[512] = "";
-            if (sscanf(line, "%255s %511s %63s %511s", dev, mp, type, opts) < 3) continue;
-            if (!strncmp(type, "overlay", 7) || !strncmp(type, "tmpfs", 5) || !strncmp(type, "devtmpfs", 8) ||
-                !strncmp(type, "proc", 4) || !strncmp(type, "sysfs", 5) || !strncmp(type, "cgroup", 6) ||
-                !strncmp(type, "devpts", 6) || !strncmp(type, "securityfs", 10) || !strncmp(type, "pstore", 6) ||
-                !strncmp(type, "debugfs", 7) || !strncmp(type, "tracefs", 7) || !strncmp(type, "squashfs", 8) ||
-                strstr(opts, "ro,") == opts) continue;
-            if (statfs(mp, &st) != 0 || st.f_bsize <= 0) continue;
-            int seen = 0;
-            for (int i = 0; i < nseen; i++) if (seen_dev[i] == (uint64_t)st.f_fsid.__val[0]) { seen = 1; break; }
-            if (seen || nseen >= 64) continue;
-            seen_dev[nseen++] = (uint64_t)st.f_fsid.__val[0];
-            uint64_t blocks = st.f_blocks, bfree = st.f_bfree;
-            if (blocks < bfree) continue;
-            total_kb += blocks * (uint64_t)st.f_bsize / 1024;
-            used_kb += (blocks - bfree) * (uint64_t)st.f_bsize / 1024;
-        }
-        fclose(f);
-    }
-    b->disk_total = total_kb / 1024;
-    b->disk_used = used_kb / 1024;
+    collect_disk_usage(b);
+    collect_gpu(b->gpu_info, sizeof(b->gpu_info));
 }
 
 static void refresh_memory(basic_t *b) {
@@ -1441,57 +1995,86 @@ static void refresh_memory(basic_t *b) {
 typedef struct {
     uint64_t read_bytes, write_bytes, read_ops, write_ops, read_ms, write_ms, io_ticks;
     int devices;
+    char fingerprint[512];
 } disk_io_t;
 
-static int disk_target(const char *name) {
-    if (strncmp(name, "loop", 4) == 0 || strncmp(name, "ram", 3) == 0 || strncmp(name, "dm-", 3) == 0) return 0;
-    return 1;
+static int disk_target_device(const basic_t *b, unsigned int major, unsigned int minor) {
+    if (!b || !b->disk_device_count) return 0;
+    for (int i = 0; i < b->disk_device_count; i++)
+        if (b->disk_major[i] == major && b->disk_minor[i] == minor) return 1;
+    return 0;
 }
 
-static disk_io_t read_disk_io(void) {
+static disk_io_t read_disk_io(const basic_t *b) {
     disk_io_t d;
     memset(&d, 0, sizeof(d));
     FILE *f = fopen("/proc/diskstats", "rb");
     if (!f) return d;
+    char ids[MAX_DISK_DEVICES][32];
+    int nid = 0;
     char line[512];
     while (fgets(line, sizeof(line), f)) {
-        int major = 0, minor = 0;
+        unsigned int major = 0, minor = 0;
         char name[64] = "";
-        unsigned long long f1 = 0, f2 = 0, f3 = 0, f4 = 0, f5 = 0, f6 = 0, f7 = 0, f8 = 0, f9 = 0, f10 = 0, f11 = 0, f12 = 0, f13 = 0, f14 = 0;
-        int n = sscanf(line, "%d %d %63s %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu",
-                       &major, &minor, name, &f1,&f2,&f3,&f4,&f5,&f6,&f7,&f8,&f9,&f10,&f11,&f12,&f13,&f14);
-        if (n < 14 || !disk_target(name)) continue;
-        if (strstr(name, "p") && (isdigit((unsigned char)name[strlen(name)-1]))) {
-            int has_parent = 0;
-            for (const char *p = name; *p; p++) if (*p == 'p' && isdigit((unsigned char)p[1])) { has_parent = 1; break; }
-            if (has_parent) continue;
-        }
-        d.read_bytes += f3 * 512;
-        d.write_bytes += f7 * 512;
-        d.read_ops += f1;
-        d.write_ops += f5;
-        d.read_ms += f2;
-        d.write_ms += f6;
-        d.io_ticks += f10 + f13;
-        d.devices++;
+        unsigned long long v[14] = {0};
+        int n = sscanf(line, "%u %u %63s %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu",
+                       &major, &minor, name, &v[0], &v[1], &v[2], &v[3], &v[4], &v[5], &v[6], &v[7],
+                       &v[8], &v[9], &v[10], &v[11], &v[12], &v[13]);
+        if (n < 14 || !disk_target_device(b, major, minor)) continue;
+        char id[32];
+        snprintf(id, sizeof(id), "%u:%u", major, minor);
+        int seen = 0;
+        for (int i = 0; i < nid; i++) if (!strcmp(ids[i], id)) { seen = 1; break; }
+        if (!seen && nid < MAX_DISK_DEVICES) xstrlcpy(ids[nid++], id, sizeof(ids[0]));
+        d.read_bytes += v[2] * 512;
+        d.write_bytes += v[6] * 512;
+        d.read_ops += v[0];
+        d.write_ops += v[4];
+        d.read_ms += v[3];
+        d.write_ms += v[7];
+        d.io_ticks += v[9];
     }
     fclose(f);
+    qsort(ids, (size_t)nid, sizeof(ids[0]), disk_id_cmp);
+    size_t pos = 0;
+    for (int i = 0; i < nid; i++) {
+        int n = snprintf(d.fingerprint + pos, sizeof(d.fingerprint) - pos, "%s%s", i ? "," : "", ids[i]);
+        if (n < 0 || (size_t)n >= sizeof(d.fingerprint) - pos) break;
+        pos += (size_t)n;
+    }
+    d.devices = nid;
     return d;
 }
 
+static void store_disk_baseline(agent_t *a, long long now, const disk_io_t *d) {
+    a->prev_disk_ms = now;
+    a->prev_disk_read = d->read_bytes;
+    a->prev_disk_write = d->write_bytes;
+    a->prev_disk_read_ops = d->read_ops;
+    a->prev_disk_write_ops = d->write_ops;
+    a->prev_disk_read_time = d->read_ms;
+    a->prev_disk_write_time = d->write_ms;
+    a->prev_disk_io_ticks = d->io_ticks;
+    xstrlcpy(a->prev_disk_fingerprint, d->fingerprint, sizeof(a->prev_disk_fingerprint));
+    a->prev_disk_valid = 1;
+}
+
 static void update_disk_io(agent_t *a, long long now) {
-    disk_io_t d = read_disk_io();
+    disk_io_t d = read_disk_io(&a->basic);
     if (!a->prev_disk_valid || a->prev_disk_ms == 0) {
-        a->prev_disk_ms = now;
-        a->prev_disk_read = d.read_bytes; a->prev_disk_write = d.write_bytes;
-        a->prev_disk_read_ops = d.read_ops; a->prev_disk_write_ops = d.write_ops;
-        a->prev_disk_read_time = d.read_ms; a->prev_disk_write_time = d.write_ms;
-        a->prev_disk_io_ticks = d.io_ticks;
-        a->prev_disk_valid = 1;
+        store_disk_baseline(a, now, &d);
         return;
     }
     double sec = (double)(now - a->prev_disk_ms) / 1000.0;
-    if (sec <= 0) return;
+    int fingerprint_changed = *a->prev_disk_fingerprint && *d.fingerprint &&
+                              strcmp(a->prev_disk_fingerprint, d.fingerprint) != 0;
+    if (sec <= 0 || fingerprint_changed || !d.devices) {
+        a->metrics.disk_read_bps = a->metrics.disk_write_bps = 0;
+        a->metrics.disk_read_iops = a->metrics.disk_write_iops = 0;
+        a->metrics.disk_await = a->metrics.disk_util = 0;
+        store_disk_baseline(a, now, &d);
+        return;
+    }
     uint64_t rb = d.read_bytes >= a->prev_disk_read ? d.read_bytes - a->prev_disk_read : 0;
     uint64_t wb = d.write_bytes >= a->prev_disk_write ? d.write_bytes - a->prev_disk_write : 0;
     uint64_t ro = d.read_ops >= a->prev_disk_read_ops ? d.read_ops - a->prev_disk_read_ops : 0;
@@ -1504,14 +2087,9 @@ static void update_disk_io(agent_t *a, long long now) {
     a->metrics.disk_read_iops = (double)ro / sec;
     a->metrics.disk_write_iops = (double)wo / sec;
     a->metrics.disk_await = (ro + wo) ? (double)(rt + wt) / (double)(ro + wo) : 0.0;
-    double devs = d.devices > 0 ? (double)d.devices : 1.0;
-    a->metrics.disk_util = (double)it / sec / 10.0 / devs;
+    a->metrics.disk_util = (double)it / sec / 10.0 / (double)d.devices;
     if (a->metrics.disk_util > 100) a->metrics.disk_util = 100;
-    a->prev_disk_ms = now;
-    a->prev_disk_read = d.read_bytes; a->prev_disk_write = d.write_bytes;
-    a->prev_disk_read_ops = d.read_ops; a->prev_disk_write_ops = d.write_ops;
-    a->prev_disk_read_time = d.read_ms; a->prev_disk_write_time = d.write_ms;
-    a->prev_disk_io_ticks = d.io_ticks;
+    store_disk_baseline(a, now, &d);
 }
 
 typedef struct {
@@ -1623,20 +2201,26 @@ static void apply_correction(agent_t *a, const char *rx_gb, const char *tx_gb) {
     a->monthly_rx = rx; a->monthly_tx = tx;
 }
 
-static int tcp_connect_ms(const char *target, int default_port, int timeout_ms, int *rtt) {
+static int split_probe_target(const char *target, char *host, size_t hostsz, int default_port, int *port) {
     if (!target || !*target) return -1;
-    char host[256];
-    xstrlcpy(host, target, sizeof(host));
-    int port = default_port;
+    xstrlcpy(host, target, hostsz);
+    *port = default_port;
     char *bracket = NULL;
     if (host[0] == '[') {
         bracket = strchr(host, ']');
-        if (bracket) { *bracket = '\0'; char *colon = strchr(bracket + 1, ':'); if (colon) port = atoi(colon + 1); memmove(host, host + 1, strlen(host)); }
+        if (bracket) { *bracket = '\0'; char *colon = strchr(bracket + 1, ':'); if (colon) *port = atoi(colon + 1); memmove(host, host + 1, strlen(host)); }
     } else {
         char *colon = strrchr(host, ':');
-        if (colon && strchr(host, ':') == colon) { port = atoi(colon + 1); *colon = '\0'; }
+        if (colon && strchr(host, ':') == colon) { *port = atoi(colon + 1); *colon = '\0'; }
     }
-    if (!*host || port < 1 || port > 65535) return -1;
+    if (!*host || *port < 1 || *port > 65535) return -1;
+    return 0;
+}
+
+static int tcp_connect_ms(const char *target, int default_port, int timeout_ms, int *rtt) {
+    char host[256];
+    int port = 80;
+    if (split_probe_target(target, host, sizeof(host), default_port, &port) != 0) return -1;
     char portstr[16];
     snprintf(portstr, sizeof(portstr), "%d", port);
     struct addrinfo hints, *res = NULL;
@@ -1670,6 +2254,97 @@ static int tcp_connect_ms(const char *target, int default_port, int timeout_ms, 
     return 0;
 }
 
+#define ICMP_ECHO4_REQUEST 8
+#define ICMP_ECHO4_REPLY 0
+#define ICMP_ECHO6_REQUEST 128
+#define ICMP_ECHO6_REPLY 129
+static const unsigned char ICMP_TAG[8] = { 'c', 'f', 's', 'm', 'i', 'c', 'm', 'p' };
+
+static long long mono_ms(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (long long)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+}
+
+static uint16_t icmp4_checksum(const unsigned char *p, size_t n) {
+    uint32_t sum = 0;
+    for (size_t i = 0; i + 1 < n; i += 2) sum += ((uint32_t)p[i] << 8) | p[i + 1];
+    if (n & 1) sum += (uint32_t)p[n - 1] << 8;
+    while (sum >> 16) sum = (sum & 0xffff) + (sum >> 16);
+    return (uint16_t)~sum;
+}
+
+static int icmp_echo_ms(const char *target, int timeout_ms, int *rtt) {
+    char host[256];
+    int port = 80;
+    if (split_probe_target(target, host, sizeof(host), 80, &port) != 0) return -1;
+    (void)port;
+    struct addrinfo hints, *res = NULL;
+    memset(&hints, 0, sizeof(hints));
+    hints.ai_family = AF_UNSPEC;
+    hints.ai_socktype = SOCK_DGRAM;
+    if (getaddrinfo(host, NULL, &hints, &res) != 0) return -1;
+    unsigned char packet[48], reply[256];
+    int result = -1;
+    for (struct addrinfo *cur = res; cur; cur = cur->ai_next) {
+        int family = cur->ai_family;
+        if (family != AF_INET && family != AF_INET6) continue;
+        int proto = family == AF_INET ? IPPROTO_ICMP : IPPROTO_ICMPV6;
+        int fd = socket(family, SOCK_RAW, proto);
+        int dgram = 0;
+        if (fd < 0 && (errno == EACCES || errno == EPERM)) {
+            fd = socket(family, SOCK_DGRAM, proto);
+            dgram = 1;
+        }
+        if (fd < 0) {
+            log_debug("ICMP socket unavailable: %s", strerror(errno));
+            continue;
+        }
+        struct timeval tv;
+        tv.tv_sec = timeout_ms / 1000;
+        tv.tv_usec = (timeout_ms % 1000) * 1000;
+        setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+        if (family == AF_INET6) {
+            int offset = 2;
+            setsockopt(fd, IPPROTO_IPV6, IPV6_CHECKSUM, &offset, sizeof(offset));
+        }
+        memset(packet, 0, sizeof(packet));
+        packet[0] = (unsigned char)(family == AF_INET ? ICMP_ECHO4_REQUEST : ICMP_ECHO6_REQUEST);
+        packet[4] = 0x12;
+        packet[5] = 0x34;
+        packet[6] = 0x00;
+        packet[7] = 0x01;
+        memcpy(packet + 8, ICMP_TAG, sizeof(ICMP_TAG));
+        long long sent = mono_ms();
+        memcpy(packet + 16, &sent, sizeof(sent));
+        if (!dgram && family == AF_INET) {
+            uint16_t sum = icmp4_checksum(packet, sizeof(packet));
+            packet[2] = (unsigned char)(sum >> 8);
+            packet[3] = (unsigned char)(sum & 0xff);
+        }
+        ssize_t sent_bytes = sendto(fd, packet, sizeof(packet), 0, cur->ai_addr, cur->ai_addrlen);
+        if (sent_bytes == (ssize_t)sizeof(packet)) {
+            char from[128];
+            socklen_t fromlen = sizeof(from);
+            ssize_t n = recvfrom(fd, reply, sizeof(reply), 0, (struct sockaddr *)from, &fromlen);
+            int expected = family == AF_INET ? ICMP_ECHO4_REPLY : ICMP_ECHO6_REPLY;
+            if (n >= (ssize_t)(8 + sizeof(ICMP_TAG) + sizeof(sent)) &&
+                reply[0] == expected && reply[1] == 0 &&
+                memcmp(reply + 8, ICMP_TAG, sizeof(ICMP_TAG)) == 0 &&
+                memcmp(reply + 16, packet + 16, sizeof(sent)) == 0) {
+                int ms = (int)(mono_ms() - sent);
+                if (ms < 1) ms = 1;
+                *rtt = ms;
+                result = 0;
+            }
+        }
+        close(fd);
+        if (result == 0) break;
+    }
+    freeaddrinfo(res);
+    return result;
+}
+
 static void add_probe(probe_hist_t *h, long long now, const char *target, int rtt, int ok) {
     if (!target || !*target) { h->count = 0; h->target[0] = '\0'; return; }
     if (strcmp(h->target, target) != 0) {
@@ -1698,57 +2373,131 @@ static probe_result_t probe_snapshot(probe_hist_t *h, long long now) {
     return r;
 }
 
+static const char *IPV4_ENDPOINTS[] = {
+    "https://www.visa.cn/cdn-cgi/trace",
+    "https://www.qualcomm.cn/cdn-cgi/trace",
+    "https://edge-ip.html.zone/geo",
+    "https://vercel-ip.html.zone/geo",
+    "http://ipv4.ip.sb",
+    "https://api.ipify.org?format=json",
+    "https://cloudflare.com/cdn-cgi/trace"
+};
+
+static const char *IPV6_ENDPOINTS[] = {
+    "https://v6.ip.zxinc.org/info.php?type=json",
+    "https://api6.ipify.org?format=json",
+    "https://ipv6.icanhazip.com",
+    "http://api-ipv6.ip.sb/geoip",
+    "https://cloudflare.com/cdn-cgi/trace"
+};
+
+static int ip4_mapped(const unsigned char *addr6) {
+    for (int i = 0; i < 10; i++) if (addr6[i]) return 0;
+    return addr6[10] == 0xff && addr6[11] == 0xff;
+}
+
+static int parse_ip_candidate(const char *raw, int want_v4, char *out, size_t outsz) {
+    unsigned char addr[16];
+    if (want_v4) {
+        if (inet_pton(AF_INET, raw, addr) != 1) return 0;
+        return inet_ntop(AF_INET, addr, out, outsz) != NULL;
+    }
+    if (inet_pton(AF_INET6, raw, addr) != 1 || ip4_mapped(addr)) return 0;
+    return inet_ntop(AF_INET6, addr, out, outsz) != NULL;
+}
+
+static int extract_ip_from_body(const char *body, int want_v4, char *out, size_t outsz) {
+    const char *p = body;
+    while (p && *p) {
+        const char *e = strchr(p, '\n');
+        size_t len = e ? (size_t)(e - p) : strlen(p);
+        if (len >= 3 && !strncmp(p, "ip=", 3)) {
+            char line[256];
+            size_t n = len - 3 < sizeof(line) - 1 ? len - 3 : sizeof(line) - 1;
+            memcpy(line, p + 3, n);
+            line[n] = '\0';
+            if (parse_ip_candidate(xtrim(line), want_v4, out, outsz)) return 1;
+        }
+        if (!e) break;
+        p = e + 1;
+    }
+    const char *allowed = want_v4 ? "0123456789." : "0123456789abcdefABCDEF:";
+    char token[256];
+    size_t tn = 0;
+    for (const char *q = body;; q++) {
+        if (*q && strchr(allowed, *q) && tn < sizeof(token) - 1) { token[tn++] = *q; continue; }
+        if (tn) {
+            token[tn] = '\0';
+            if (parse_ip_candidate(token, want_v4, out, outsz)) return 1;
+            tn = 0;
+        }
+        if (!*q) break;
+    }
+    return 0;
+}
+
+static int ip_http_get(const char *url, int family, int timeout_sec, http_resp_t *resp) {
+    int old = g_ip_family;
+    g_ip_family = family;
+    int rc = http_request(NULL, url, "GET", NULL, NULL, "curl/8.0.1", resp, timeout_sec);
+    g_ip_family = old;
+    return rc;
+}
+
+static int lookup_public_ip(const char *worker_url, int want_v4, char *out, size_t outsz) {
+    long long deadline = mono_ms() + IP_LOOKUP_TIMEOUT_SEC * 1000;
+    int family = want_v4 ? AF_INET : AF_INET6;
+    http_resp_t r;
+    url_t u;
+    if (worker_url && *worker_url && parse_url(worker_url, &u) == 0 &&
+        (!strcmp(u.scheme, "http") || !strcmp(u.scheme, "https"))) {
+        char url[1024];
+        snprintf(url, sizeof(url), "%s://%s/cdn-cgi/trace", u.scheme, u.hostport);
+        long long started = mono_ms();
+        if (ip_http_get(url, family, IP_WORKER_TIMEOUT_SEC, &r) == 200 &&
+            extract_ip_from_body(r.body, want_v4, out, outsz)) return 1;
+        long long used = mono_ms() - started;
+        if (used >= IP_LOOKUP_TIMEOUT_SEC * 1000) return 0;
+        deadline = started + IP_LOOKUP_TIMEOUT_SEC * 1000;
+    }
+    const char **list = want_v4 ? IPV4_ENDPOINTS : IPV6_ENDPOINTS;
+    int count = want_v4 ? (int)(sizeof(IPV4_ENDPOINTS) / sizeof(IPV4_ENDPOINTS[0]))
+                        : (int)(sizeof(IPV6_ENDPOINTS) / sizeof(IPV6_ENDPOINTS[0]));
+    for (int i = 0; i < count; i++) {
+        long long remain = deadline - mono_ms();
+        if (remain <= 0) break;
+        int timeout = IP_ATTEMPT_TIMEOUT_SEC;
+        if (remain < (long long)timeout * 1000) timeout = (int)(remain / 1000);
+        if (timeout < 1) break;
+        if (ip_http_get(list[i], family, timeout, &r) == 200 &&
+            extract_ip_from_body(r.body, want_v4, out, outsz)) return 1;
+    }
+    return 0;
+}
+
 static void network_tick(agent_t *a, long long now) {
     if (!a->last_probe_ms || now - a->last_probe_ms >= PROBE_INTERVAL_SEC * 1000) {
         const char *targets[8] = {
             a->cfg.ct, a->cfg.cu, a->cfg.cm, a->cfg.bd,
             a->cfg.node[0], a->cfg.node[1], a->cfg.node[2], a->cfg.node[3]
         };
+        int icmp = strcmp(a->cfg.ping_mode, "icmp") == 0;
         for (int i = 0; i < 8; i++) {
             int rtt = -1;
-            int ok = tcp_connect_ms(targets[i], 80, 1500, &rtt) == 0;
+            int ok = icmp
+                ? icmp_echo_ms(targets[i], ICMP_TIMEOUT_MS, &rtt) == 0
+                : tcp_connect_ms(targets[i], 80, TCP_PROBE_TIMEOUT_MS, &rtt) == 0;
             add_probe(&a->probes.hist[i], now, targets[i], rtt, ok);
             a->probes.result[i] = probe_snapshot(&a->probes.hist[i], now);
         }
         a->last_probe_ms = now;
     }
     if (!a->last_ip_ms || now - a->last_ip_ms >= IP_INTERVAL_SEC * 1000) {
-        url_t u;
-        if (parse_url(a->cfg.worker_url, &u) == 0) {
-            char url[768];
-            snprintf(url, sizeof(url), "%s://%s/cdn-cgi/trace", u.scheme, u.hostport);
-            http_resp_t r;
-            if (http_request(a, url, "GET", NULL, NULL, "curl/8.0.1", &r, 5) == 200) {
-                const char *p = strstr(r.body, "ip=");
-                if (p) {
-                    p += 3;
-                    char ip[64] = "";
-                    size_t i = 0;
-                    while (*p && *p != '\r' && *p != '\n' && i < sizeof(ip) - 1) ip[i++] = *p++;
-                    ip[i] = '\0';
-                    if (strchr(ip, ':')) xstrlcpy(a->probes.ipv6, ip, sizeof(a->probes.ipv6));
-                    else xstrlcpy(a->probes.ipv4, ip, sizeof(a->probes.ipv4));
-                }
-            }
-        }
-        if (!*a->probes.ipv4) {
-            http_resp_t r;
-            if (http_request(a, "https://api.ipify.org?format=json", "GET", NULL, NULL, "curl/8.0.1", &r, 5) == 200) {
-                const char *p = strstr(r.body, "\"ip\"");
-                if (p) {
-                    p = strchr(p, ':');
-                    if (p) {
-                        p++;
-                        while (*p == ' ' || *p == '"') p++;
-                        char ip[64] = "";
-                        size_t i = 0;
-                        while (*p && *p != '"' && i < sizeof(ip) - 1) ip[i++] = *p++;
-                        ip[i] = '\0';
-                        if (*ip) xstrlcpy(a->probes.ipv4, ip, sizeof(a->probes.ipv4));
-                    }
-                }
-            }
-        }
+        char ip[64];
+        if (lookup_public_ip(a->cfg.worker_url, 1, ip, sizeof(ip)))
+            xstrlcpy(a->probes.ipv4, ip, sizeof(a->probes.ipv4));
+        if (lookup_public_ip(a->cfg.worker_url, 0, ip, sizeof(ip)))
+            xstrlcpy(a->probes.ipv6, ip, sizeof(a->probes.ipv6));
         a->last_ip_ms = now;
     }
 }
@@ -1777,7 +2526,34 @@ static void probe_json(buf_t *b, const cfg_t *cfg, const probe_state_t *p, int i
     buf_add(b, "\"%d\"", loss ? r.loss : r.rtt);
 }
 
-static void append_metrics_json(buf_t *b, const agent_t *a, const metric_t *m) {
+static long long sat_add_ll(long long a, long long b) {
+    if (b > 0 && a > LLONG_MAX - b) return LLONG_MAX;
+    if (b < 0 && a < LLONG_MIN - b) return LLONG_MIN;
+    return a + b;
+}
+
+static long long sat_sub_ll(long long a, long long b) {
+    if (b < 0 && a > LLONG_MAX + b) return LLONG_MAX;
+    if (b > 0 && a < LLONG_MIN + b) return LLONG_MIN;
+    return a - b;
+}
+
+static int clock_timestamp(const agent_t *a, long long at_mono, long long at_wall, long long *out) {
+    (void)at_wall;
+    if (!a->clock.valid) return 0;
+    long long delta = sat_sub_ll(at_mono, a->clock.anchor_mono_ms);
+    if (delta > 24LL * 3600 * 1000 || delta < -24LL * 3600 * 1000) return 0;
+    *out = sat_add_ll(a->clock.accurate_at_anchor_ms, delta);
+    return 1;
+}
+
+static long long clock_correct_local(const agent_t *a, long long local_ts, long long at_mono, long long at_wall) {
+    long long accurate;
+    if (!clock_timestamp(a, at_mono, at_wall, &accurate)) return local_ts;
+    return sat_add_ll(local_ts, sat_sub_ll(accurate, at_wall));
+}
+
+static void append_metrics_json(buf_t *b, const agent_t *a, const metric_t *m, long long mono, long long wall) {
     json_str_field(b, "cpu", m->cpu); buf_add(b, ",");
     json_str_field(b, "ram_total", m->ram_total); buf_add(b, ",");
     json_str_field(b, "ram_used", m->ram_used); buf_add(b, ",");
@@ -1788,7 +2564,13 @@ static void append_metrics_json(buf_t *b, const agent_t *a, const metric_t *m) {
     buf_add(b, "\"disk\":{\"read_bps\":%.2f,\"write_bps\":%.2f,\"read_iops\":%.2f,\"write_iops\":%.2f,\"await_ms\":%.2f,\"util\":%.2f},",
             m->disk_read_bps, m->disk_write_bps, m->disk_read_iops, m->disk_write_iops, m->disk_await, m->disk_util);
     json_str_field(b, "load_avg", m->loadavg); buf_add(b, ",");
-    json_str_field(b, "boot_time", m->boot_time); buf_add(b, ",");
+    long long boot = parse_ll(m->boot_time, 0);
+    if (boot > 0) {
+        char corrected[32];
+        snprintf(corrected, sizeof(corrected), "%lld", clock_correct_local(a, boot, mono, wall));
+        json_str_field(b, "boot_time", corrected);
+    } else json_str_field(b, "boot_time", m->boot_time);
+    buf_add(b, ",");
     json_str_field(b, "net_rx", m->net_rx); buf_add(b, ",");
     json_str_field(b, "net_tx", m->net_tx); buf_add(b, ",");
     json_str_field(b, "net_rx_monthly", m->net_rx_monthly); buf_add(b, ",");
@@ -1802,7 +2584,8 @@ static void append_metrics_json(buf_t *b, const agent_t *a, const metric_t *m) {
     char cores[32];
     snprintf(cores, sizeof(cores), "%d", a->basic.cores);
     json_str_field(b, "cpu_cores", cores); buf_add(b, ",");
-    buf_add(b, "\"gpu_info\":null,");
+    if (*a->basic.gpu_info) buf_add(b, "\"gpu_info\":%s,", a->basic.gpu_info);
+    else buf_add(b, "\"gpu_info\":null,");
     json_str_field(b, "processes", m->processes); buf_add(b, ",");
     json_str_field(b, "tcp_conn", m->tcp_conn); buf_add(b, ",");
     json_str_field(b, "udp_conn", m->udp_conn); buf_add(b, ",");
@@ -1859,7 +2642,7 @@ static void refresh_metrics(agent_t *a, long long now, int full) {
     (void)cores;
 }
 
-static void append_sample(agent_t *a, long long now) {
+static void append_sample(agent_t *a, long long now, long long mono) {
     if (a->sample_count >= MAX_SAMPLES) {
         memmove(a->samples, a->samples + 1, sizeof(sample_t) * (MAX_SAMPLES - 1));
         a->sample_count = MAX_SAMPLES - 1;
@@ -1867,6 +2650,7 @@ static void append_sample(agent_t *a, long long now) {
     sample_t *s = &a->samples[a->sample_count++];
     memset(s, 0, sizeof(*s));
     s->ts = now;
+    s->mono = mono;
     xstrlcpy(s->cpu, a->metrics.cpu, sizeof(s->cpu));
     xstrlcpy(s->ram_total, a->metrics.ram_total, sizeof(s->ram_total));
     xstrlcpy(s->ram_used, a->metrics.ram_used, sizeof(s->ram_used));
@@ -1877,18 +2661,17 @@ static void append_sample(agent_t *a, long long now) {
     a->last_sample_ms = now;
 }
 
-static void append_time_json(buf_t *b, const agent_t *a, long long now) {
-    long long local = now;
-    if (!a->clock.valid || now - a->clock.anchor_ms > 24LL * 3600 * 1000) {
-        buf_add(b, "\"time\":{\"local_ts\":%lld,\"accurate_ts\":null,\"offset_ms\":null,\"source\":null,\"round_trip_ms\":null,\"sample_age_ms\":null}", local);
+static void append_time_json(buf_t *b, const agent_t *a, long long mono, long long wall) {
+    if (!a->clock.valid || mono - a->clock.anchor_mono_ms > 24LL * 3600 * 1000) {
+        buf_add(b, "\"time\":{\"local_ts\":%lld,\"accurate_ts\":null,\"offset_ms\":null,\"source\":null,\"round_trip_ms\":null,\"sample_age_ms\":null}", wall);
         return;
     }
-    long long accurate = a->clock.accurate_at_anchor_ms + (now - a->clock.anchor_ms);
-    long long offset = accurate - local;
-    long long age = now - a->clock.anchor_ms;
-    if (age < 0) age = 0;
+    long long delta = sat_sub_ll(mono, a->clock.anchor_mono_ms);
+    long long accurate = sat_add_ll(a->clock.accurate_at_anchor_ms, delta);
+    long long offset = sat_sub_ll(accurate, wall);
+    long long age = delta < 0 ? 0 : delta;
     buf_add(b, "\"time\":{\"local_ts\":%lld,\"accurate_ts\":%lld,\"offset_ms\":%lld,\"source\":\"date\",\"round_trip_ms\":%lld,\"sample_age_ms\":%lld}",
-            local, accurate, offset, a->clock.round_trip_ms, age);
+            wall, accurate, offset, a->clock.round_trip_ms, age);
 }
 
 static int should_report_config_state(agent_t *a, long long now) {
@@ -1900,14 +2683,14 @@ static int should_report_config_state(agent_t *a, long long now) {
     return 0;
 }
 
-static void build_report_body(agent_t *a, long long now, buf_t *out) {
+static void build_report_body(agent_t *a, long long now, long long mono, buf_t *out) {
     buf_init(out);
     buf_add(out, "{");
     json_str_field(out, "id", a->cfg.server_id); buf_add(out, ",");
     json_str_field(out, "secret", a->cfg.secret); buf_add(out, ",");
-    append_time_json(out, a, now); buf_add(out, ",");
+    append_time_json(out, a, mono, now); buf_add(out, ",");
     buf_add(out, "\"metrics\":{");
-    append_metrics_json(out, a, &a->metrics);
+    append_metrics_json(out, a, &a->metrics, mono, now);
     buf_add(out, "},");
     buf_add(out, "\"collect_interval\":%d,\"report_interval\":%d", a->cfg.collect_interval, a->cfg.report_interval);
     if (!*a->cfg.server_id && *a->cfg.name) { buf_add(out, ","); json_str_field(out, "name", a->cfg.name); }
@@ -1922,7 +2705,9 @@ static void build_report_body(agent_t *a, long long now, buf_t *out) {
         for (int i = 0; i < a->sample_count; i++) {
             sample_t *s = &a->samples[i];
             if (i) buf_add(out, ",");
-            buf_add(out, "{\"ts\":%lld,\"metrics\":{", s->ts);
+            long long ts = s->ts, calibrated;
+            if (clock_timestamp(a, s->mono, s->ts, &calibrated)) ts = calibrated;
+            buf_add(out, "{\"ts\":%lld,\"metrics\":{", ts);
             json_str_field(out, "cpu", s->cpu); buf_add(out, ",");
             json_str_field(out, "ram_total", s->ram_total); buf_add(out, ",");
             json_str_field(out, "ram_used", s->ram_used); buf_add(out, ",");
@@ -2026,14 +2811,23 @@ static void reset_state_after_config(agent_t *a) {
 }
 
 static int apply_remote_config(agent_t *a, const char *body, const char *md5, int allow_missing_md5) {
-    if (!body || !*body || strlen(body) > 1024) return -1;
+    if (!body || strlen(body) > 1024) return -1;
+    char trimmed[1025];
+    xstrlcpy(trimmed, body, sizeof(trimmed));
+    char *body_trimmed = xtrim(trimmed);
+    if (!*body_trimmed) return -1;
+    body = body_trimmed;
     static const char *allowed[] = {
         "collect_interval", "report_interval", "wss_report_interval", "reset_day", "schema_version",
         "custom_ct", "custom_cu", "custom_cm", "custom_bd", "node_1", "node_2", "node_3", "node_4",
         "interface", "connection_mode", "ping_mode", "rx_correction", "tx_correction", "update", NULL
     };
     for (const char *p = body; *p; p++) {
-        if (!isalnum((unsigned char)*p) && !strchr("=&+-.%_", *p)) return -1;
+        unsigned char c = (unsigned char)*p;
+        int ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+                 strchr("=&.,:%+-*?[]_", c);
+        if (!ok) return -1;
+        if (c == '%' && (!isxdigit((unsigned char)p[1]) || !isxdigit((unsigned char)p[2]))) return -1;
     }
     const char *p = body;
     while (*p) {
@@ -2180,35 +2974,89 @@ static void clear_wss_disabled(agent_t *a, const char *reason) {
     log_info("WSS re-enabled by server: %s", reason ? reason : "active");
 }
 
+static int wss_schedule_reason_ok(const char *raw) {
+    if (!raw) return 0;
+    char tmp[128];
+    xstrlcpy(tmp, raw, sizeof(tmp));
+    char *reason = xtrim(tmp);
+    for (char *p = reason; *p; p++) *p = (char)tolower((unsigned char)*p);
+    return !strcmp(reason, "wss_schedule_inactive") ||
+           !strcmp(reason, "wss_schedule_empty") ||
+           !strcmp(reason, "wss_disabled");
+}
+
+static int wss_header_mode_ok(const char *raw) {
+    if (!raw || !*raw) return 1;
+    char tmp[64];
+    xstrlcpy(tmp, raw, sizeof(tmp));
+    char *mode = xtrim(tmp);
+    for (char *p = mode; *p; p++) *p = (char)tolower((unsigned char)*p);
+    return !strcmp(mode, "inactive") || !strcmp(mode, "disabled");
+}
+
+static int wss_reason_from_frame(const char *frame, char *out, size_t outsz) {
+    if (json_get_str(frame, "text", out, outsz)) return 1;
+    if (json_get_str(frame, "error", out, outsz)) return 1;
+    return 0;
+}
+
+static int wss_schedule_reason_from_handshake(const http_resp_t *r, char *out, size_t outsz) {
+    *out = '\0';
+    if (!wss_header_mode_ok(r->wss_mode)) return 0;
+    if (wss_schedule_reason_ok(r->wss_reason)) {
+        xstrlcpy(out, r->wss_reason, outsz);
+        return 1;
+    }
+    char *body = xtrim((char *)r->body);
+    if (wss_schedule_reason_ok(body)) {
+        xstrlcpy(out, body, outsz);
+        return 1;
+    }
+    char text[128];
+    if (json_get_str(r->body, "text", text, sizeof(text)) && wss_schedule_reason_ok(text)) {
+        xstrlcpy(out, text, outsz);
+        return 1;
+    }
+    if (json_get_str(r->body, "error", text, sizeof(text)) && wss_schedule_reason_ok(text)) {
+        xstrlcpy(out, text, outsz);
+        return 1;
+    }
+    return 0;
+}
+
 static void handle_wss_headers(agent_t *a, const http_resp_t *r) {
     char mode[32], reason[96];
     xstrlcpy(mode, r->wss_mode, sizeof(mode));
     xstrlcpy(reason, r->wss_reason, sizeof(reason));
     for (char *p = mode; *p; p++) *p = (char)tolower((unsigned char)*p);
     for (char *p = reason; *p; p++) *p = (char)tolower((unsigned char)*p);
-    int schedule = !strcmp(reason, "wss_schedule_inactive") || !strcmp(reason, "wss_schedule_empty") || !strcmp(reason, "wss_disabled");
+    int schedule = wss_schedule_reason_ok(reason);
     if ((!strcmp(mode, "inactive") || !strcmp(mode, "disabled")) && schedule) set_wss_disabled(a, reason);
     else if (!strcmp(mode, "active") && schedule) clear_wss_disabled(a, reason);
 }
 
-static void update_clock(agent_t *a, const http_resp_t *r, long long started, long long received) {
+static void update_clock(agent_t *a, const http_resp_t *r, long long started_mono, long long received_mono, long long received_wall) {
     long long date = parse_http_date_ms(r->date);
     if (!date) return;
-    long long rt = received - started;
+    long long rt = sat_sub_ll(received_mono, started_mono);
     if (rt < 0) rt = 0;
-    long long accurate = date + (rt + 1) / 2;
+    long long accurate = sat_add_ll(date, (rt + 1) / 2);
     if (a->clock.valid) {
-        long long current = a->clock.accurate_at_anchor_ms + (received - a->clock.anchor_ms);
-        long long diff = current > accurate ? current - accurate : accurate - current;
-        if (diff <= 20000) return;
+        long long current;
+        if (clock_timestamp(a, received_mono, received_wall, &current)) {
+            long long diff = sat_sub_ll(current, accurate);
+            if (diff < 0) diff = -diff;
+            if (diff <= 20000) return;
+        }
     }
     a->clock.valid = 1;
-    a->clock.anchor_ms = received;
+    a->clock.anchor_mono_ms = received_mono;
     a->clock.accurate_at_anchor_ms = accurate;
     a->clock.round_trip_ms = rt;
 }
 
-static void handle_report_response(agent_t *a, const http_resp_t *r, long long started, long long received) {
+static void handle_report_response(agent_t *a, const http_resp_t *r, long long received,
+                                   long long started_mono, long long received_mono) {
     apply_auto_discovery(a, r);
     if (r->status == 404 && !*r->auto_discovery && !*a->cfg.server_id) {
         a->discovery_failed = 1;
@@ -2218,7 +3066,7 @@ static void handle_report_response(agent_t *a, const http_resp_t *r, long long s
     if (r->status < 200 || r->status >= 300) return;
     apply_remote_ua(a, r->ua);
     handle_wss_headers(a, r);
-    update_clock(a, r, started, received);
+    update_clock(a, r, started_mono, received_mono, received);
     char body_copy[HTTP_BODY_CAP];
     xstrlcpy(body_copy, r->body, sizeof(body_copy));
     char *body = xtrim(body_copy);
@@ -2286,6 +3134,7 @@ static int ws_send_frame(conn_t *c, unsigned char opcode, const char *payload, s
 }
 
 static void wss_close(agent_t *a) {
+    if (a->wss.connected) ws_send_frame(&a->wss.conn, 0x8, "\x03\xe8", 2);
     if (a->wss.conn.fd_out >= 0 || a->wss.conn.pid > 0) close_conn(&a->wss.conn);
     a->wss.connected = 0;
     a->wss.rxlen = 0;
@@ -2293,6 +3142,43 @@ static void wss_close(agent_t *a) {
     a->wss.frag_opcode = 0;
     memset(&a->wss.conn, 0, sizeof(a->wss.conn));
     a->wss.conn.fd_in = a->wss.conn.fd_out = -1;
+}
+
+static const char *REMOTE_CONFIG_KEYS[] = {
+    "collect_interval", "report_interval", "wss_report_interval", "reset_day", "schema_version",
+    "interface", "connection_mode", "ping_mode", "custom_ct", "custom_cu", "custom_cm", "custom_bd",
+    "node_1", "node_2", "node_3", "node_4", "rx_correction", "tx_correction", "update", NULL
+};
+
+static void build_config_query(const char *src, char *out, size_t outsz) {
+    buf_t q;
+    buf_init(&q);
+    char v[512], enc[1200];
+    for (int i = 0; REMOTE_CONFIG_KEYS[i]; i++) {
+        if (json_get_str(src, REMOTE_CONFIG_KEYS[i], v, sizeof(v))) {
+            url_encode(v, enc, sizeof(enc));
+            if (q.len) buf_add(&q, "&");
+            buf_add(&q, "%s=%s", REMOTE_CONFIG_KEYS[i], enc);
+        }
+    }
+    xstrlcpy(out, q.data, outsz);
+}
+
+static int wss_config_payload(const char *obj, char *body, size_t bodysz, char *md5, size_t md5sz) {
+    *body = '\0';
+    *md5 = '\0';
+    char headers[512];
+    if (json_get_obj(obj, "headers", headers, sizeof(headers))) {
+        if (!json_get_str(headers, "X-Agent-Config-Md5", md5, md5sz) &&
+            !json_get_str(headers, "x-agent-config-md5", md5, md5sz)) md5[0] = '\0';
+    }
+    if (!json_get_str(obj, "body", body, bodysz) &&
+        !json_get_str(obj, "config", body, bodysz)) body[0] = '\0';
+    if (!*md5 && !json_get_str(obj, "config_md5", md5, md5sz) &&
+        !json_get_str(obj, "configMd5", md5, md5sz) &&
+        !json_get_str(obj, "md5", md5, md5sz)) md5[0] = '\0';
+    if (!*body) build_config_query(obj, body, bodysz);
+    return *body != '\0';
 }
 
 static void config_from_frame(agent_t *a, const char *frame) {
@@ -2305,24 +3191,17 @@ static void config_from_frame(agent_t *a, const char *frame) {
     if (!json_get_str(frame, "config_md5", md5, sizeof(md5)) &&
         !json_get_str(frame, "configMd5", md5, sizeof(md5)) &&
         !json_get_str(frame, "md5", md5, sizeof(md5))) md5[0] = '\0';
-    if (!*body) {
-        static const char *keys[] = {
-            "collect_interval", "report_interval", "wss_report_interval", "reset_day", "schema_version",
-            "interface", "connection_mode", "ping_mode", "custom_ct", "custom_cu", "custom_cm", "custom_bd",
-            "node_1", "node_2", "node_3", "node_4", "rx_correction", "tx_correction", "update", NULL
-        };
-        buf_t q;
-        buf_init(&q);
-        char v[512], enc[1200];
-        for (int i = 0; keys[i]; i++) {
-            if (json_get_str(frame, keys[i], v, sizeof(v))) {
-                url_encode(v, enc, sizeof(enc));
-                if (q.len) buf_add(&q, "&");
-                buf_add(&q, "%s=%s", keys[i], enc);
-            }
-        }
-        xstrlcpy(body, q.data, sizeof(body));
+    char headers[512];
+    if (!*md5 && json_get_obj(frame, "headers", headers, sizeof(headers))) {
+        if (!json_get_str(headers, "X-Agent-Config-Md5", md5, sizeof(md5)) &&
+            !json_get_str(headers, "x-agent-config-md5", md5, sizeof(md5))) md5[0] = '\0';
     }
+    char obj[WS_MSG_CAP];
+    if (!*body && json_get_obj(frame, "payload", obj, sizeof(obj)))
+        wss_config_payload(obj, body, sizeof(body), md5, sizeof(md5));
+    if (!*body && json_get_obj(frame, "config", obj, sizeof(obj)))
+        wss_config_payload(obj, body, sizeof(body), md5, sizeof(md5));
+    if (!*body) build_config_query(frame, body, sizeof(body));
     if (!*body) return;
     long long now = now_ms();
     if (a->wss.last_config_ms && now - a->wss.last_config_ms < CONFIG_STATE_INTERVAL_SEC * 1000) return;
@@ -2353,12 +3232,18 @@ static void wss_process_text(agent_t *a, const char *text, size_t len, int *hell
         if (!json_get_bool(frame, "realtimeHint", 0)) note_success(a);
         char ua[128];
         if (json_get_str(frame, "ua", ua, sizeof(ua))) apply_remote_ua(a, ua);
-        if (strstr(frame, "\"body\"") || strstr(frame, "\"config\"") || strstr(frame, "\"config_md5\"")) config_from_frame(a, frame);
+        if (strstr(frame, "\"body\"") || strstr(frame, "\"config\"") || strstr(frame, "\"config_body\"") ||
+            strstr(frame, "\"config_md5\"") || strstr(frame, "\"configMd5\"") || strstr(frame, "\"md5\"") ||
+            strstr(frame, "\"payload\"") || strstr(frame, "\"headers\"")) config_from_frame(a, frame);
         return;
     }
     if (!strcmp(type, "error")) {
         long long code = json_get_int(frame, "code", 0);
-        if (code == 409) { set_wss_disabled(a, "schedule inactive"); return; }
+        char reason[128];
+        if (code == 409 && wss_reason_from_frame(frame, reason, sizeof(reason)) && wss_schedule_reason_ok(reason)) {
+            set_wss_disabled(a, reason);
+            return;
+        }
         note_failure(a, (int)code);
         a->wss.pause_until_ms = now_ms() + WSS_PROTOCOL_PAUSE_SEC * 1000;
         log_warn("WSS server error code=%lld", code);
@@ -2408,14 +3293,24 @@ static int wss_read_frames(agent_t *a, int *hello_seen) {
         unsigned char *payload = buf + off + need;
         if (masked) for (uint64_t i = 0; i < plen; i++) payload[i] ^= mask[i & 3];
         size_t consumed = need + (size_t)plen;
+        a->wss.last_frame_ms = now_ms();
         if (opcode == 0x9) {
             ws_send_frame(&a->wss.conn, 0xA, (const char *)payload, (size_t)plen);
         } else if (opcode == 0xA) {
             log_debug("WSS pong");
         } else if (opcode == 0x8) {
             int code = plen >= 2 ? (payload[0] << 8) | payload[1] : 0;
+            ws_send_frame(&a->wss.conn, 0x8, (const char *)payload, (size_t)plen);
             if (code == 1008) note_failure(a, 401);
-            if (code == 1013) set_wss_disabled(a, "wss_schedule_inactive");
+            if (code == 1013) {
+                char reason[128] = "";
+                if (plen > 2) {
+                    size_t n = (size_t)plen - 2 < sizeof(reason) - 1 ? (size_t)plen - 2 : sizeof(reason) - 1;
+                    memcpy(reason, payload + 2, n);
+                    reason[n] = '\0';
+                }
+                if (wss_schedule_reason_ok(reason)) set_wss_disabled(a, reason);
+            }
             a->wss.connected = 0;
         } else if (opcode == 0x1 || opcode == 0x2 || opcode == 0x0) {
             if (opcode != 0) {
@@ -2485,14 +3380,26 @@ static int wss_connect(agent_t *a) {
     if (conn_write_all(&a->wss.conn, req.data, req.len) != 0) { wss_close(a); return -1; }
     buf_t raw;
     buf_init(&raw);
-    long long started = now_ms();
+    long long started_mono = mono_ms();
     int rc = conn_read_until(&a->wss.conn, &raw, "\r\n\r\n", WSS_HANDSHAKE_TIMEOUT_SEC * 1000);
+    long long received_mono = mono_ms();
     long long received = now_ms();
     if (rc <= 0) { log_debug("WSS handshake read failed rc=%d", rc); wss_close(a); return -1; }
     http_resp_t handshake;
     parse_http_resp(&raw, &handshake);
     log_debug("WSS handshake status=%d headers_len=%zu", handshake.status, strlen(handshake.headers));
-    if (handshake.status == 409) { set_wss_disabled(a, *handshake.wss_reason ? handshake.wss_reason : "wss_schedule_inactive"); wss_close(a); return -2; }
+    if (handshake.status == 409) {
+        char reason[128];
+        if (wss_schedule_reason_from_handshake(&handshake, reason, sizeof(reason))) {
+            set_wss_disabled(a, reason);
+            wss_close(a);
+            return -2;
+        }
+        note_failure(a, 409);
+        a->wss.pause_until_ms = received + WSS_PROTOCOL_PAUSE_SEC * 1000;
+        wss_close(a);
+        return -2;
+    }
     if (handshake.status == 401 || handshake.status == 403 || handshake.status == 404) {
         note_failure(a, handshake.status);
         a->wss.pause_until_ms = received + WSS_PROTOCOL_PAUSE_SEC * 1000;
@@ -2509,7 +3416,7 @@ static int wss_connect(agent_t *a) {
         log_debug("WSS accept mismatch got=%s want=%s", got ? got : "(null)", accept);
         wss_close(a); return -1;
     }
-    update_clock(a, &handshake, started, received);
+    update_clock(a, &handshake, started_mono, received_mono, received);
 
     int hello = 0;
     long long deadline = received + WSS_HANDSHAKE_TIMEOUT_SEC * 1000;
@@ -2521,6 +3428,7 @@ static int wss_connect(agent_t *a) {
         }
     }
     if (!hello) { wss_close(a); return -1; }
+    a->wss.last_frame_ms = now_ms();
     a->wss.connected = 1;
     a->wss.backoff_sec = WSS_NETWORK_RETRY_SEC;
     a->wss.retry_at_ms = 0;
@@ -2534,7 +3442,18 @@ static void manage_wss(agent_t *a, long long now) {
         if (a->wss.connected || a->wss.conn.fd_out >= 0) wss_close(a);
         return;
     }
-    if (a->wss.connected) return;
+    if (a->wss.connected) {
+        long long interval = a->wss.dynamic_interval_ms > 0
+            ? a->wss.dynamic_interval_ms : (long long)DEFAULT_WSS_REPORT_INTERVAL * 1000;
+        long long idle_timeout = interval + 15000;
+        if (idle_timeout < 15000) idle_timeout = 15000;
+        if (a->wss.last_frame_ms && now - a->wss.last_frame_ms > idle_timeout) {
+            log_debug("WSS idle timeout after %lldms", now - a->wss.last_frame_ms);
+            wss_close(a);
+            a->wss.retry_at_ms = now + WSS_NETWORK_RETRY_SEC * 1000;
+        }
+        return;
+    }
     if (now < a->wss.pause_until_ms || now < a->wss.retry_at_ms) return;
     int rc = wss_connect(a);
     if (rc == 0) return;
@@ -2571,15 +3490,16 @@ static void tick(agent_t *a, long long now) {
     int sample_due = collect > 0 && (!a->last_sample_ms || now - a->last_sample_ms >= collect * 1000);
     int post_due = !wss_on && (!a->last_post_ms || now - a->last_post_ms >= report_interval * 1000);
     if (!wss_due && !post_due && !sample_due) return;
+    long long mono = mono_ms();
 
     int full = (wss_due || post_due) && (!a->full_valid || now - a->full_at_ms >= report_interval * 1000);
     if (full) collect_basic(&a->basic);
     refresh_metrics(a, now, full);
-    if (sample_due) append_sample(a, now);
+    if (sample_due) append_sample(a, now, mono);
     if (!wss_due && !post_due) return;
 
     buf_t body;
-    build_report_body(a, now, &body);
+    build_report_body(a, now, mono, &body);
     log_debug("report bytes=%zu samples=%d via=%s", body.len, a->sample_count, wss_due ? "wss" : "post");
     if (wss_due) {
         if (wss_send_report(a, body.data) == 0) {
@@ -2593,11 +3513,11 @@ static void tick(agent_t *a, long long now) {
     a->last_post_attempt_ms = now;
     buf_t headers;
     agent_headers(&headers, a);
-    long long started = now_ms();
+    long long started_mono = mono_ms();
     int status = http_request(a, a->cfg.worker_url, "POST", body.data, headers.data, a->cfg.ua, &a->report_resp, HTTP_TIMEOUT_SEC);
-    long long received = now_ms();
+    long long received_mono = mono_ms(), received = now_ms();
     http_resp_t *resp = &a->report_resp;
-    if (status > 0) handle_report_response(a, resp, started, received);
+    if (status > 0) handle_report_response(a, resp, received, started_mono, received_mono);
     int ok = status >= 200 && status < 300;
     if (!ok && status >= 400) note_failure(a, status);
     if (ok) note_success(a);
@@ -2815,7 +3735,7 @@ static void print_help(void) {
     printf("  cf-probe uninstall [-instance=NAME]\n");
     printf("  cf-probe version\n\n");
     printf("Install options: -name -interval -collect_interval -ct -cu -cm -bd -node_1..4\n");
-    printf("  -interface -reset_day -connection_mode=auto|http -ping_mode=tcp -ua -auto_update\n");
+    printf("  -interface -reset_day -connection_mode=auto|http -ping_mode=tcp|icmp -ua -auto_update\n");
 }
 
 int main(int argc, char **argv) {

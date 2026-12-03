@@ -10,6 +10,10 @@ LDFLAGS ?= -s
 SRC := cfsm-agent.c
 DYNAMIC := cf-probe
 MUSL_BIN := cf-probe-musl
+BEARSSL_DIR := bearssl
+BEARSSL_LIB := $(BEARSSL_DIR)/build/libbearssl.a
+BEARSSL_LIB_MUSL := $(BEARSSL_DIR)/build-musl/libbearssl.a
+BEARSSL_CFLAGS := -I$(BEARSSL_DIR)/inc
 
 HAS_MUSL := $(shell command -v $(MUSL_CC) 2>/dev/null)
 
@@ -22,11 +26,17 @@ else
 all: $(MUSL_BIN)
 endif
 
-$(DYNAMIC): $(SRC)
-	$(CC) $(CFLAGS) -Wall -Wextra -o $@ $(SRC) -lm $(LDFLAGS)
+$(BEARSSL_LIB):
+	$(MAKE) -C $(BEARSSL_DIR) lib
 
-$(MUSL_BIN): $(SRC)
-	$(MUSL_CC) $(CFLAGS) -Wall -Wextra -static -o $@ $(SRC) -lm $(LDFLAGS)
+$(BEARSSL_LIB_MUSL):
+	$(MAKE) -C $(BEARSSL_DIR) lib BUILD=build-musl CC=$(MUSL_CC)
+
+$(DYNAMIC): $(SRC) $(BEARSSL_LIB)
+	$(CC) $(CFLAGS) $(BEARSSL_CFLAGS) -Wall -Wextra -o $@ $(SRC) $(BEARSSL_LIB) -lm $(LDFLAGS)
+
+$(MUSL_BIN): $(SRC) $(BEARSSL_LIB_MUSL)
+	$(MUSL_CC) $(CFLAGS) $(BEARSSL_CFLAGS) -Wall -Wextra -static -o $@ $(SRC) $(BEARSSL_LIB_MUSL) -lm $(LDFLAGS)
 
 dynamic: $(DYNAMIC)
 
@@ -34,3 +44,5 @@ musl: $(MUSL_BIN)
 
 clean:
 	rm -f $(DYNAMIC) $(MUSL_BIN)
+	$(MAKE) -C $(BEARSSL_DIR) clean
+	$(MAKE) -C $(BEARSSL_DIR) clean BUILD=build-musl

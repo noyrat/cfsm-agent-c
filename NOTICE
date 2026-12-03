@@ -4,7 +4,7 @@ cfsm-agent-c
 This project is a C reimplementation derived from the Go project cfsm-agent.
 
 Upstream project:
-  Source:      /workspace/cfsm-agent
+  Source:      Go project cfsm-agent (local path may vary; commit is authoritative)
   Branch:      main
   Commit:      4645cca395a96061e1a979c970507fce12053123
   Subject:     refactor(cfprobe): 清理无调用方的死代码
@@ -17,3 +17,11 @@ licensed under the same MIT License.
 
 The upstream project notes that some monitoring metric conventions reference
 komari-agent. No komari-agent source code is copied into this repository.
+
+Bundled dependency:
+  BearSSL 0.6 (https://bearssl.org/)
+  Copyright (c) 2016 Thomas Pornin <pornin@bolet.org>
+  License: MIT (see bearssl/LICENSE.txt)
+
+When CFSM_INSECURE_TLS=1 is set, TLS connections fall back to the system
+openssl s_client command for debugging only; no OpenSSL library is linked.
