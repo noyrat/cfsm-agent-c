@@ -1507,6 +1507,16 @@ static void mkdir_p(const char *path) {
     mkdir(tmp, 0755);
 }
 
+static void mkdir_parent(const char *path) {
+    char dir[512];
+    xstrlcpy(dir, path, sizeof(dir));
+    char *slash = strrchr(dir, '/');
+    if (!slash) return;
+    if (slash == dir) dir[1] = '\0';
+    else *slash = '\0';
+    if (*dir) mkdir_p(dir);
+}
+
 static void build_paths(paths_t *p, const char *instance, const char *config_override) {
     memset(p, 0, sizeof(*p));
     const char *base = instance && *instance ? instance : "cf-probe";
@@ -3640,7 +3650,7 @@ static void self_exe(char *out, size_t n) {
 static int copy_file(const char *src, const char *dst) {
     FILE *in = fopen(src, "rb");
     if (!in) return -1;
-    mkdir_p(dst);
+    mkdir_parent(dst);
     char tmp[600];
     snprintf(tmp, sizeof(tmp), "%s.tmp", dst);
     FILE *out = fopen(tmp, "wb");
@@ -3692,15 +3702,23 @@ static int cmd_install(int argc, char **argv, const char *instance) {
     }
     char exe[512];
     self_exe(exe, sizeof(exe));
-    copy_file(exe, paths.binary_file);
+    if (copy_file(exe, paths.binary_file) != 0) {
+        log_warn("failed to copy binary to %s", paths.binary_file);
+        return 1;
+    }
     char unit[2048];
     snprintf(unit, sizeof(unit),
         "[Unit]\nDescription=cfsm-agent-c\nAfter=network-online.target\nWants=network-online.target\n"
         "[Service]\nType=simple\nExecStart=%s run -config=%s\nRestart=always\nRestartSec=5\n"
         "[Install]\nWantedBy=multi-user.target\n", paths.binary_file, paths.config_file);
-    mkdir_p(paths.service_file);
+    mkdir_parent(paths.service_file);
     FILE *f = fopen(paths.service_file, "wb");
-    if (f) { fwrite(unit, 1, strlen(unit), f); fclose(f); }
+    if (!f) {
+        log_warn("failed to write %s", paths.service_file);
+        return 1;
+    }
+    fwrite(unit, 1, strlen(unit), f);
+    fclose(f);
     if (access("/bin/systemctl", X_OK) == 0) {
         char cmd[1024];
         snprintf(cmd, sizeof(cmd), "systemctl daemon-reload >/dev/null 2>&1; systemctl enable --now %s.service >/dev/null 2>&1", paths.service);
