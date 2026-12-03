@@ -22,8 +22,15 @@ jobs:
       - name: Build in Debian 11 container
         run: |
           docker run --rm -v "$PWD":/src -w /src debian:11 sh -ec '
-            apt-get update
-            DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            printf "%s\n" \
+              "deb http://archive.debian.org/debian bullseye main" \
+              "deb http://archive.debian.org/debian-security bullseye-security main" \
+              "deb http://archive.debian.org/debian bullseye-updates main" \
+              > /etc/apt/sources.list
+            rm -rf /etc/apt/sources.list.d/*
+            APT_OPTS="-o Acquire::Check-Valid-Until=false -o Acquire::AllowInsecureRepositories=true -o APT::Get::AllowUnauthenticated=true"
+            apt-get $APT_OPTS update
+            DEBIAN_FRONTEND=noninteractive apt-get $APT_OPTS install -y --no-install-recommends \
               build-essential ca-certificates
             rm -rf /var/lib/apt/lists/*
             make clean
