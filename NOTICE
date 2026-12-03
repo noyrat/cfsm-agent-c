@@ -1,0 +1,19 @@
+cfsm-agent-c
+============
+
+This project is a C reimplementation derived from the Go project cfsm-agent.
+
+Upstream project:
+  Source:      /workspace/cfsm-agent
+  Branch:      main
+  Commit:      4645cca395a96061e1a979c970507fce12053123
+  Subject:     refactor(cfprobe): 清理无调用方的死代码
+  Copyright:   Copyright (c) 2026 huilang-me
+  License:     MIT (see LICENSE)
+
+The C rewrite, protocol compatibility work, build scripts, and documentation
+in this repository are Copyright (c) 2026 cfsm-agent-c contributors and are
+licensed under the same MIT License.
+
+The upstream project notes that some monitoring metric conventions reference
+komari-agent. No komari-agent source code is copied into this repository.
