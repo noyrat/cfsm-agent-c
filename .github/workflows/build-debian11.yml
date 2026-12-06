@@ -12,8 +12,8 @@ permissions:
   contents: write
 
 jobs:
-  glibc-debian11:
-    name: glibc (Debian 11)
+  linux-glibc:
+    name: Linux x86_64 glibc (Debian 11)
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
@@ -31,30 +31,31 @@ jobs:
             APT_OPTS="-o Acquire::Check-Valid-Until=false -o Acquire::AllowInsecureRepositories=true -o APT::Get::AllowUnauthenticated=true"
             apt-get $APT_OPTS update
             DEBIAN_FRONTEND=noninteractive apt-get $APT_OPTS install -y --no-install-recommends \
-              build-essential ca-certificates
+              build-essential ca-certificates bash
             rm -rf /var/lib/apt/lists/*
             make clean
             make dynamic
             ./cf-probe help
+            ./cf-probe version
+            bash -n install.sh
           '
 
       - name: Package glibc artifact
         run: |
-          mkdir -p dist/glibc
-          cp cf-probe dist/glibc/cf-probe
-          cp LICENSE NOTICE README.md dist/glibc/
-          tar -C dist/glibc -czf cfsm-agent-c-debian11-glibc.tar.gz \
-            cf-probe LICENSE NOTICE README.md
+          mkdir -p dist/linux-x86_64-glibc
+          cp cf-probe install.sh LICENSE NOTICE README.md dist/linux-x86_64-glibc/
+          tar -C dist/linux-x86_64-glibc -czf cfsm-agent-c-linux-x86_64-glibc.tar.gz \
+            cf-probe install.sh LICENSE NOTICE README.md
 
       - name: Upload glibc artifact
         uses: actions/upload-artifact@v4
         with:
-          name: cfsm-agent-c-debian11-glibc
-          path: cfsm-agent-c-debian11-glibc.tar.gz
+          name: cfsm-agent-c-linux-x86_64-glibc
+          path: cfsm-agent-c-linux-x86_64-glibc.tar.gz
           if-no-files-found: error
 
-  musl-alpine:
-    name: musl (Alpine)
+  linux-musl:
+    name: Linux x86_64 musl (Alpine)
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
@@ -63,43 +64,201 @@ jobs:
       - name: Build in Alpine container
         run: |
           docker run --rm -v "$PWD":/src -w /src alpine:3.20 sh -ec '
-            apk add --no-cache build-base musl-dev
+            apk add --no-cache build-base musl-dev bash
             make clean
             make musl MUSL_CC=cc
             ./cf-probe-musl help
+            ./cf-probe-musl version
+            bash -n install.sh
           '
 
       - name: Package musl artifact
         run: |
-          mkdir -p dist/musl
-          cp cf-probe-musl dist/musl/cf-probe
-          cp LICENSE NOTICE README.md dist/musl/
-          tar -C dist/musl -czf cfsm-agent-c-alpine-musl.tar.gz \
-            cf-probe LICENSE NOTICE README.md
+          mkdir -p dist/linux-x86_64-musl
+          cp cf-probe-musl dist/linux-x86_64-musl/cf-probe
+          cp install.sh LICENSE NOTICE README.md dist/linux-x86_64-musl/
+          tar -C dist/linux-x86_64-musl -czf cfsm-agent-c-linux-x86_64-musl.tar.gz \
+            cf-probe install.sh LICENSE NOTICE README.md
 
       - name: Upload musl artifact
         uses: actions/upload-artifact@v4
         with:
-          name: cfsm-agent-c-alpine-musl
-          path: cfsm-agent-c-alpine-musl.tar.gz
+          name: cfsm-agent-c-linux-x86_64-musl
+          path: cfsm-agent-c-linux-x86_64-musl.tar.gz
+          if-no-files-found: error
+
+  linux-arm64:
+    name: Linux arm64 glibc (cross)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install cross toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends gcc-aarch64-linux-gnu
+
+      - name: Cross build
+        run: |
+          make clean
+          make linux-arm64
+          aarch64-linux-gnu-readelf -h cf-probe-arm64 | grep -q 'AArch64'
+          bash -n install.sh
+
+      - name: Package arm64 artifact
+        run: |
+          mkdir -p dist/linux-arm64-glibc
+          cp cf-probe-arm64 dist/linux-arm64-glibc/cf-probe
+          cp install.sh LICENSE NOTICE README.md dist/linux-arm64-glibc/
+          tar -C dist/linux-arm64-glibc -czf cfsm-agent-c-linux-arm64-glibc.tar.gz \
+            cf-probe install.sh LICENSE NOTICE README.md
+
+      - name: Upload arm64 artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: cfsm-agent-c-linux-arm64-glibc
+          path: cfsm-agent-c-linux-arm64-glibc.tar.gz
+          if-no-files-found: error
+
+  macos:
+    name: macOS ${{ matrix.arch }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-15-intel
+            arch: x86_64
+          - os: macos-15
+            arch: arm64
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Build
+        run: |
+          make clean
+          make dynamic
+          ./cf-probe help
+          ./cf-probe version
+          bash -n install.sh
+
+      - name: Package macOS artifact
+        run: |
+          mkdir -p dist/macos-${{ matrix.arch }}
+          cp cf-probe install.sh LICENSE NOTICE README.md dist/macos-${{ matrix.arch }}/
+          tar -C dist/macos-${{ matrix.arch }} -czf cfsm-agent-c-macos-${{ matrix.arch }}.tar.gz \
+            cf-probe install.sh LICENSE NOTICE README.md
+
+      - name: Upload macOS artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: cfsm-agent-c-macos-${{ matrix.arch }}
+          path: cfsm-agent-c-macos-${{ matrix.arch }}.tar.gz
+          if-no-files-found: error
+
+  freebsd:
+    name: FreeBSD x86_64
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Build in FreeBSD VM
+        uses: vmactions/freebsd-vm@v1
+        with:
+          usesh: true
+          prepare: pkg install -y gmake bash
+          run: |
+            gmake clean
+            gmake dynamic
+            ./cf-probe help
+            ./cf-probe version
+            bash -n install.sh
+
+      - name: Package FreeBSD artifact
+        run: |
+          mkdir -p dist/freebsd-x86_64
+          cp cf-probe install.sh LICENSE NOTICE README.md dist/freebsd-x86_64/
+          tar -C dist/freebsd-x86_64 -czf cfsm-agent-c-freebsd-x86_64.tar.gz \
+            cf-probe install.sh LICENSE NOTICE README.md
+
+      - name: Upload FreeBSD artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: cfsm-agent-c-freebsd-x86_64
+          path: cfsm-agent-c-freebsd-x86_64.tar.gz
+          if-no-files-found: error
+
+  windows:
+    name: Windows x86_64 (MinGW)
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup MSYS2 MinGW64
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: MINGW64
+          install: mingw-w64-x86_64-gcc make
+
+      - name: Cross build
+        shell: msys2 {0}
+        run: |
+          make clean
+          make windows MINGW_CC=gcc MINGW_AR=ar
+
+      - name: Validate PowerShell installer
+        shell: pwsh
+        run: |
+          $tokens = $null
+          $errors = $null
+          [void][System.Management.Automation.Language.Parser]::ParseFile(
+            (Resolve-Path install.ps1).Path, [ref]$tokens, [ref]$errors)
+          if ($errors.Count -gt 0) {
+            $errors | ForEach-Object { Write-Error $_ }
+            exit 1
+          }
+
+      - name: Package Windows artifact
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist/windows-x86_64 | Out-Null
+          Copy-Item cf-probe.exe, install.ps1, install.cmd, LICENSE, NOTICE, README.md -Destination dist/windows-x86_64
+          Compress-Archive -Path dist/windows-x86_64/* -DestinationPath cfsm-agent-c-windows-x86_64.zip -Force
+
+      - name: Upload Windows artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: cfsm-agent-c-windows-x86_64
+          path: cfsm-agent-c-windows-x86_64.zip
           if-no-files-found: error
 
   release:
     name: GitHub Release
-    needs: [glibc-debian11, musl-alpine]
+    needs: [linux-glibc, linux-musl, linux-arm64, macos, freebsd, windows]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
       - name: Download artifacts
         uses: actions/download-artifact@v4
         with:
           path: dist
           merge-multiple: true
 
+      - name: Copy standalone installers
+        run: |
+          cp install.sh install.ps1 install.cmd dist/
+
       - name: Generate checksums
         run: |
           cd dist
-          sha256sum *.tar.gz > SHA256SUMS
+          sha256sum *.tar.gz *.zip install.sh install.ps1 install.cmd > SHA256SUMS
           cat SHA256SUMS
 
       - name: Create GitHub Release
@@ -108,4 +267,8 @@ jobs:
           generate_release_notes: true
           files: |
             dist/*.tar.gz
+            dist/*.zip
+            dist/install.sh
+            dist/install.ps1
+            dist/install.cmd
             dist/SHA256SUMS

@@ -2,41 +2,20 @@
 // Copyright (c) 2026 huilang-me
 // Copyright (c) 2026 cfsm-agent-c contributors
 
-#define _GNU_SOURCE
-#include <arpa/inet.h>
+#include "platform.h"
+
 #include <ctype.h>
-#include <dirent.h>
-#include <errno.h>
-#include <fcntl.h>
-#include <fnmatch.h>
-#include <inttypes.h>
-#include <limits.h>
-#include <math.h>
-#include <netdb.h>
-#include <netinet/in.h>
-#include <netinet/tcp.h>
-#include <poll.h>
-#include <pthread.h>
 #include <signal.h>
-#include <stdarg.h>
-#include <stdbool.h>
-#include <stdint.h>
-#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <strings.h>
+
+#ifndef _WIN32
+#include <arpa/inet.h>
+#endif
+#if defined(__linux__)
 #include <sys/file.h>
-#include <sys/random.h>
-#include <sys/socket.h>
-#include <sys/stat.h>
 #include <sys/statfs.h>
-#include <sys/time.h>
-#include <sys/types.h>
-#include <sys/un.h>
-#include <sys/wait.h>
-#include <sys/utsname.h>
-#include <time.h>
-#include <unistd.h>
+#endif
 
 #include "bearssl.h"
 
@@ -112,13 +91,10 @@ typedef struct {
 } cfg_t;
 
 typedef struct {
-    char service[64];
     char config_dir[512];
     char config_file[512];
     char traffic_file[512];
-    char service_file[512];
-    char binary_file[512];
-    char lock_file[256];
+    char lock_file[512];
 } paths_t;
 
 typedef struct {
@@ -129,8 +105,8 @@ typedef struct {
 } tls_ctx_t;
 
 typedef struct {
-    int fd_in;
-    int fd_out;
+    cfsm_fd_t fd_in;
+    cfsm_fd_t fd_out;
     int pid;
     int tls;
     tls_ctx_t *tls_ctx;
@@ -297,9 +273,7 @@ typedef struct {
 } agent_t;
 
 static long long now_ms(void) {
-    struct timespec ts;
-    clock_gettime(CLOCK_REALTIME, &ts);
-    return (long long)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+    return cfsm_wall_ms();
 }
 
 static void logf_(const char *level, const char *fmt, ...) {
@@ -527,7 +501,7 @@ static void collect_gpu(char *out, size_t cap) {
         "nvidia-smi --query-gpu=index,name,utilization.gpu --format=csv,noheader,nounits 2>/dev/null"
     };
     for (int q = 0; q < 2 && b.len == 0; q++) {
-        FILE *fp = popen(queries[q], "r");
+        FILE *fp = cfsm_popen(queries[q], "r");
         if (!fp) continue;
         char line[1024];
         int count = 0;
@@ -535,32 +509,26 @@ static void collect_gpu(char *out, size_t cap) {
             char *p = xtrim(line);
             if (*p) gpu_append_row(p, q == 0 ? 5 : 1, &b, &count);
         }
-        pclose(fp);
+        cfsm_pclose(fp);
         if (count && b.len + 1 < GPU_INFO_CAP) {
             b.data[b.len++] = ']';
             b.data[b.len] = '\0';
         } else if (!count) { b.len = 0; b.data[0] = '\0'; }
     }
     if (!b.len) {
-        FILE *fp = popen("rocm-smi --showproductname --showuse 2>/dev/null", "r");
+        FILE *fp = cfsm_popen("rocm-smi --showproductname --showuse 2>/dev/null", "r");
         if (fp) {
             char line[256];
             if (fgets(line, sizeof(line), fp) && *xtrim(line))
                 gpu_add(&b, "[{\"name\":\"AMD ROCm GPU\",\"info\":0,\"id\":\"0\"}]");
-            pclose(fp);
+            cfsm_pclose(fp);
         }
     }
     if (b.len) xstrlcpy(out, b.data, cap);
 }
 
 static void random_bytes(void *out, size_t n) {
-    unsigned char *p = out;
-    ssize_t got = getrandom(p, n, 0);
-    if (got == (ssize_t)n) return;
-    FILE *f = fopen("/dev/urandom", "rb");
-    if (f && fread(p, 1, n, f) == n) { fclose(f); return; }
-    if (f) fclose(f);
-    for (size_t i = 0; i < n; i++) p[i] = (unsigned char)rand();
+    cfsm_random(out, n);
 }
 
 static const char b64_alpha[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
@@ -781,6 +749,7 @@ static void close_conn(conn_t *c) {
         free(c->tls_ctx);
         c->tls_ctx = NULL;
     }
+#ifndef _WIN32
     if (c->pid > 0) {
         int st = 0;
         if (waitpid(c->pid, &st, WNOHANG) == 0) {
@@ -789,8 +758,9 @@ static void close_conn(conn_t *c) {
         }
         c->pid = 0;
     }
-    if (c->fd_in >= 0 && c->fd_in != c->fd_out) close(c->fd_in);
-    if (c->fd_out >= 0) close(c->fd_out);
+#endif
+    if (c->fd_in >= 0 && c->fd_in != c->fd_out) cfsm_sock_close(c->fd_in);
+    if (c->fd_out >= 0) cfsm_sock_close(c->fd_out);
     c->fd_in = c->fd_out = -1;
 }
 
@@ -802,29 +772,30 @@ static int conn_connect_tcp(const char *host, int port, int timeout_sec) {
     char portstr[16];
     snprintf(portstr, sizeof(portstr), "%d", port);
     if (getaddrinfo(host, portstr, &hints, &res) != 0) return -1;
-    int fd = -1;
+    cfsm_fd_t fd = -1;
     for (cur = res; cur; cur = cur->ai_next) {
         fd = socket(cur->ai_family, cur->ai_socktype, cur->ai_protocol);
         if (fd < 0) continue;
-        int flags = fcntl(fd, F_GETFL, 0);
-        fcntl(fd, F_SETFL, flags | O_NONBLOCK);
-        if (connect(fd, cur->ai_addr, cur->ai_addrlen) == 0) break;
-        if (errno != EINPROGRESS && errno != EALREADY) { close(fd); fd = -1; continue; }
-        struct pollfd pfd = { fd, POLLOUT, 0 };
-        int rc = poll(&pfd, 1, timeout_sec * 1000);
-        if (rc <= 0) { close(fd); fd = -1; continue; }
+        cfsm_set_nonblock(fd);
+        if (connect((cfsm_socket_t)fd, cur->ai_addr, cur->ai_addrlen) == 0) break;
+        if (!cfsm_sock_in_progress()) { cfsm_sock_close(fd); fd = -1; continue; }
+        cfsm_pollfd_t pfd;
+        pfd.fd = (cfsm_poll_fd_t)fd;
+        pfd.events = POLLOUT;
+        pfd.revents = 0;
+        int rc = cfsm_poll(&pfd, 1, timeout_sec * 1000);
+        if (rc <= 0) { cfsm_sock_close(fd); fd = -1; continue; }
         socklen_t len = sizeof(int);
         int soerr = 0;
-        getsockopt(fd, SOL_SOCKET, SO_ERROR, &soerr, &len);
+        getsockopt((cfsm_socket_t)fd, SOL_SOCKET, SO_ERROR, (char *)&soerr, &len);
         if (soerr == 0) break;
-        close(fd); fd = -1;
+        cfsm_sock_close(fd); fd = -1;
     }
     freeaddrinfo(res);
     if (fd >= 0) {
-        int flags = fcntl(fd, F_GETFL, 0);
-        fcntl(fd, F_SETFL, flags & ~O_NONBLOCK);
+        cfsm_set_blocking(fd);
         int one = 1;
-        setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+        setsockopt((cfsm_socket_t)fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
     }
     return fd;
 }
@@ -898,19 +869,23 @@ fail:
 
 static int load_trust_anchors(void) {
     if (g_tas) return g_ntas > 0;
+    const char *env_ca = getenv("CFSM_CA_FILE");
     static const char *paths[] = {
         "/etc/ssl/certs/ca-certificates.crt",
         "/etc/ssl/cert.pem",
-        "/etc/pki/tls/certs/ca-bundle.crt"
+        "/etc/pki/tls/certs/ca-bundle.crt",
+        "/etc/ssl/certs/ca-bundle.crt"
     };
-    FILE *f = NULL;
-    char *data = NULL;
-    size_t len = 0;
-    for (size_t i = 0; i < sizeof(paths) / sizeof(paths[0]); i++) {
-        f = fopen(paths[i], "rb");
-        if (f) break;
+    FILE *f = env_ca && *env_ca ? fopen(env_ca, "rb") : NULL;
+    if (!f) {
+        for (size_t i = 0; i < sizeof(paths) / sizeof(paths[0]); i++) {
+            f = fopen(paths[i], "rb");
+            if (f) break;
+        }
     }
     if (!f) return 0;
+    char *data = NULL;
+    size_t len = 0;
     if (fseek(f, 0, SEEK_END) == 0) {
         long n = ftell(f);
         if (n > 0) {
@@ -951,9 +926,9 @@ static int load_trust_anchors(void) {
 }
 
 static int bearssl_low_read(void *ctx, unsigned char *buf, size_t len) {
-    int fd = *(int *)ctx;
+    cfsm_fd_t fd = *(cfsm_fd_t *)ctx;
     while (len > 0) {
-        ssize_t n = read(fd, buf, len);
+        ssize_t n = cfsm_sock_read(fd, buf, len);
         if (n > 0) return (int)n;
         if (n < 0 && errno == EINTR) continue;
         return -1;
@@ -962,9 +937,9 @@ static int bearssl_low_read(void *ctx, unsigned char *buf, size_t len) {
 }
 
 static int bearssl_low_write(void *ctx, const unsigned char *buf, size_t len) {
-    int fd = *(int *)ctx;
+    cfsm_fd_t fd = *(cfsm_fd_t *)ctx;
     while (len > 0) {
-        ssize_t n = write(fd, buf, len);
+        ssize_t n = cfsm_sock_write(fd, buf, len);
         if (n > 0) return (int)n;
         if (n < 0 && errno == EINTR) continue;
         return -1;
@@ -972,6 +947,7 @@ static int bearssl_low_write(void *ctx, const unsigned char *buf, size_t len) {
     return 0;
 }
 
+#ifndef _WIN32
 static int conn_open_openssl(conn_t *c, const url_t *u, int timeout_sec) {
     memset(c, 0, sizeof(*c));
     c->fd_in = c->fd_out = -1;
@@ -979,7 +955,7 @@ static int conn_open_openssl(conn_t *c, const url_t *u, int timeout_sec) {
     c->port = u->port;
     c->tls = (strcmp(u->scheme, "https") == 0 || strcmp(u->scheme, "wss") == 0);
     if (!c->tls) {
-        int fd = conn_connect_tcp(u->host, u->port, timeout_sec);
+        cfsm_fd_t fd = conn_connect_tcp(u->host, u->port, timeout_sec);
         if (fd < 0) return -1;
         c->fd_in = c->fd_out = fd;
         return 0;
@@ -1029,6 +1005,7 @@ static int conn_open_openssl(conn_t *c, const url_t *u, int timeout_sec) {
     fcntl(c->fd_out, F_SETFL, flags | O_NONBLOCK);
     return 0;
 }
+#endif
 
 static int conn_open(conn_t *c, const url_t *u, int timeout_sec) {
     memset(c, 0, sizeof(*c));
@@ -1037,12 +1014,14 @@ static int conn_open(conn_t *c, const url_t *u, int timeout_sec) {
     c->port = u->port;
     c->tls = (strcmp(u->scheme, "https") == 0 || strcmp(u->scheme, "wss") == 0);
     if (!c->tls) {
-        int fd = conn_connect_tcp(u->host, u->port, timeout_sec);
+        cfsm_fd_t fd = conn_connect_tcp(u->host, u->port, timeout_sec);
         if (fd < 0) return -1;
         c->fd_in = c->fd_out = fd;
         return 0;
     }
+#ifndef _WIN32
     if (getenv("CFSM_INSECURE_TLS")) return conn_open_openssl(c, u, timeout_sec);
+#endif
     if (!load_trust_anchors()) {
         log_debug("no CA trust anchors found");
         return -1;
@@ -1051,7 +1030,7 @@ static int conn_open(conn_t *c, const url_t *u, int timeout_sec) {
     if (fd < 0) return -1;
     c->fd_in = c->fd_out = fd;
     tls_ctx_t *t = calloc(1, sizeof(*t));
-    if (!t) { close(fd); c->fd_in = c->fd_out = -1; return -1; }
+    if (!t) { cfsm_sock_close(fd); c->fd_in = c->fd_out = -1; return -1; }
     c->tls_ctx = t;
     br_ssl_client_init_full(&t->sc, &t->xc, g_tas, g_ntas);
     br_ssl_engine_set_versions(&t->sc.eng, BR_TLS12, BR_TLS12);
@@ -1061,9 +1040,9 @@ static int conn_open(conn_t *c, const url_t *u, int timeout_sec) {
     struct timeval tv;
     tv.tv_sec = timeout_sec;
     tv.tv_usec = 0;
-    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    setsockopt((cfsm_socket_t)fd, SOL_SOCKET, SO_RCVTIMEO, (const char *)&tv, sizeof(tv));
     tv.tv_sec = 8;
-    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+    setsockopt((cfsm_socket_t)fd, SOL_SOCKET, SO_SNDTIMEO, (const char *)&tv, sizeof(tv));
     return 0;
 }
 
@@ -1074,11 +1053,14 @@ static int conn_write_all(conn_t *c, const char *data, size_t len) {
     }
     size_t off = 0;
     while (off < len) {
-        struct pollfd pfd = { c->fd_in, POLLOUT, 0 };
-        int rc = poll(&pfd, 1, 1000);
+        cfsm_pollfd_t pfd;
+        pfd.fd = (cfsm_poll_fd_t)c->fd_in;
+        pfd.events = POLLOUT;
+        pfd.revents = 0;
+        int rc = cfsm_poll(&pfd, 1, 1000);
         if (rc < 0 && errno == EINTR) continue;
         if (rc <= 0) return -1;
-        ssize_t n = write(c->fd_in, data + off, len - off);
+        ssize_t n = cfsm_sock_write(c->fd_in, data + off, len - off);
         if (n < 0) {
             if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) continue;
             return -1;
@@ -1091,8 +1073,8 @@ static int conn_write_all(conn_t *c, const char *data, size_t len) {
 static void conn_shutdown_input(conn_t *c) {
     if (c->tls_ctx) return;
     if (c->fd_in < 0) return;
-    shutdown(c->fd_in, SHUT_WR);
-    if (c->fd_in != c->fd_out) { close(c->fd_in); c->fd_in = -1; }
+    shutdown((cfsm_socket_t)c->fd_in, SHUT_WR);
+    if (c->fd_in != c->fd_out) { cfsm_sock_close(c->fd_in); c->fd_in = -1; }
 }
 
 static int conn_read_some(conn_t *c, char *buf, size_t cap, int timeout_ms) {
@@ -1102,15 +1084,18 @@ static int conn_read_some(conn_t *c, char *buf, size_t cap, int timeout_ms) {
         struct timeval tv;
         tv.tv_sec = timeout_ms / 1000;
         tv.tv_usec = (timeout_ms % 1000) * 1000;
-        setsockopt(c->fd_in, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+        setsockopt((cfsm_socket_t)c->fd_in, SOL_SOCKET, SO_RCVTIMEO, (const char *)&tv, sizeof(tv));
         int n = br_sslio_read(&c->tls_ctx->io, buf, cap);
         return n < 0 ? -1 : n;
     }
-    struct pollfd pfd = { c->fd_out, POLLIN, 0 };
-    int rc = poll(&pfd, 1, timeout_ms);
+    cfsm_pollfd_t pfd;
+    pfd.fd = (cfsm_poll_fd_t)c->fd_out;
+    pfd.events = POLLIN;
+    pfd.revents = 0;
+    int rc = cfsm_poll(&pfd, 1, timeout_ms);
     if (rc < 0 && errno == EINTR) return -2;
     if (rc <= 0) return rc == 0 ? 0 : -1;
-    ssize_t n = read(c->fd_out, buf, cap);
+    ssize_t n = cfsm_sock_read(c->fd_out, buf, cap);
     if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)) return -2;
     return (int)n;
 }
@@ -1459,14 +1444,10 @@ static void write_kv(FILE *f, const char *k, const char *v) {
     fprintf(f, "\"\n");
 }
 
-static void mkdir_p(const char *path);
-
 static int write_config(const char *path, const cfg_t *cfg) {
     char dir[512];
-    xstrlcpy(dir, path, sizeof(dir));
-    char *slash = strrchr(dir, '/');
-    if (slash) *slash = '\0';
-    if (*dir) mkdir_p(dir);
+    cfsm_dirname(dir, sizeof(dir), path);
+    if (*dir) cfsm_mkdir_p(dir);
     char tmp[600];
     snprintf(tmp, sizeof(tmp), "%s.tmp", path);
     FILE *f = fopen(tmp, "wb");
@@ -1493,77 +1474,46 @@ static int write_config(const char *path, const cfg_t *cfg) {
     WKV("CONFIG_MD5", cfg->md5);
 #undef WKV
     fclose(f);
-    chmod(tmp, 0600);
+    cfsm_chmod_private(tmp);
     if (rename(tmp, path) != 0) return -1;
     return 0;
 }
 
-static void mkdir_p(const char *path) {
-    char tmp[512];
-    xstrlcpy(tmp, path, sizeof(tmp));
-    for (char *p = tmp + 1; *p; p++) {
-        if (*p == '/') { *p = '\0'; mkdir(tmp, 0755); *p = '/'; }
-    }
-    mkdir(tmp, 0755);
+static void path_join(char *dst, size_t cap, const char *dir, const char *name) {
+    size_t n = strlen(dir);
+    int sep = n > 0 && dir[n - 1] != '/' && dir[n - 1] != '\\';
+    char sep_char = !n || sep ? CFSM_PATH_SEP : dir[n - 1];
+    snprintf(dst, cap, "%s%c%s", dir, sep_char, name);
 }
 
-static void mkdir_parent(const char *path) {
-    char dir[512];
-    xstrlcpy(dir, path, sizeof(dir));
-    char *slash = strrchr(dir, '/');
-    if (!slash) return;
-    if (slash == dir) dir[1] = '\0';
-    else *slash = '\0';
-    if (*dir) mkdir_p(dir);
-}
-
-static void build_paths(paths_t *p, const char *instance, const char *config_override) {
+static void build_paths(paths_t *p, const char *instance, const char *config_override, const char *traffic_override) {
     memset(p, 0, sizeof(*p));
     const char *base = instance && *instance ? instance : "cf-probe";
-    xstrlcpy(p->service, base, sizeof(p->service));
-    const char *home = getenv("HOME");
-    if (geteuid() == 0) {
-        snprintf(p->config_dir, sizeof(p->config_dir), "/etc/config/%s", p->service);
-        snprintf(p->binary_file, sizeof(p->binary_file), "/usr/local/bin/%s", p->service);
-        snprintf(p->service_file, sizeof(p->service_file), "/etc/systemd/system/%s.service", p->service);
-    } else {
-        snprintf(p->config_dir, sizeof(p->config_dir), "%s/.%s", home ? home : ".", p->service);
-        snprintf(p->binary_file, sizeof(p->binary_file), "%s/bin/cf-probe", p->config_dir);
-        snprintf(p->service_file, sizeof(p->service_file), "%s/.config/systemd/user/%s.service", home ? home : ".", p->service);
-    }
-    snprintf(p->lock_file, sizeof(p->lock_file), "/tmp/%s.lock", p->service);
+    const char *env_dir = getenv("CFSM_CONFIG_DIR");
+    if (env_dir && *env_dir) xstrlcpy(p->config_dir, env_dir, sizeof(p->config_dir));
+    else if (cfsm_default_config_dir(p->config_dir, sizeof(p->config_dir), base) != 0)
+        xstrlcpy(p->config_dir, ".", sizeof(p->config_dir));
+
     if (config_override && *config_override) {
         xstrlcpy(p->config_file, config_override, sizeof(p->config_file));
         char dir[512];
-        xstrlcpy(dir, config_override, sizeof(dir));
-        char *slash = strrchr(dir, '/');
-        if (slash) {
-            *slash = '\0';
-            xstrlcpy(p->config_dir, dir, sizeof(p->config_dir));
-            snprintf(p->traffic_file, sizeof(p->traffic_file), "%s/traffic.dat", p->config_dir);
-        } else {
-            xstrlcpy(p->traffic_file, "traffic.dat", sizeof(p->traffic_file));
-        }
+        cfsm_dirname(dir, sizeof(dir), config_override);
+        xstrlcpy(p->config_dir, dir, sizeof(p->config_dir));
     } else {
-        snprintf(p->config_file, sizeof(p->config_file), "%s/config.conf", p->config_dir);
-        snprintf(p->traffic_file, sizeof(p->traffic_file), "%s/traffic.dat", p->config_dir);
+        path_join(p->config_file, sizeof(p->config_file), p->config_dir, "config.conf");
     }
+    if (traffic_override && *traffic_override) xstrlcpy(p->traffic_file, traffic_override, sizeof(p->traffic_file));
+    else path_join(p->traffic_file, sizeof(p->traffic_file), p->config_dir, "traffic.dat");
+    path_join(p->lock_file, sizeof(p->lock_file), p->config_dir, "cf-probe.lock");
 }
 
-static int acquire_lock(paths_t *p) {
-    int fd = open(p->lock_file, O_CREAT | O_RDWR, 0666);
-    if (fd < 0) return -1;
-    if (flock(fd, LOCK_EX | LOCK_NB) != 0) {
-        close(fd);
-        return -1;
-    }
-    ftruncate(fd, 0);
-    char info[512];
-    snprintf(info, sizeof(info), "pid=%d\nuid=%d\nconfig=%s\n", getpid(), getuid(), p->config_file);
-    write(fd, info, strlen(info));
-    return fd;
+#ifndef __linux__
+static void read_meminfo(uint64_t *total, uint64_t *used, uint64_t *swap_total, uint64_t *swap_used) {
+    cfsm_mem_t m;
+    cfsm_read_mem(&m);
+    *total = m.total; *used = m.used; *swap_total = m.swap_total; *swap_used = m.swap_used;
 }
-
+#else
 static void read_meminfo(uint64_t *total, uint64_t *used, uint64_t *swap_total, uint64_t *swap_used) {
     uint64_t t = 0, avail = 0, freeb = 0, buffers = 0, cached = 0, st = 0, sf = 0;
     FILE *f = fopen("/proc/meminfo", "rb");
@@ -1591,6 +1541,7 @@ static void read_meminfo(uint64_t *total, uint64_t *used, uint64_t *swap_total, 
     *swap_total = st / 1024;
     *swap_used = st >= sf ? (st - sf) / 1024 : 0;
 }
+#endif
 
 static int excluded_iface(const char *name) {
     static const char *prefixes[] = {
@@ -1609,11 +1560,19 @@ static int include_iface(const char *name, const char *wanted) {
     for (char *p = strtok(copy, ","); p; p = strtok(NULL, ",")) {
         char *pat = xtrim(p);
         if (!*pat) continue;
-        if (!strcmp(pat, name) || fnmatch(pat, name, 0) == 0) return 1;
+        if (!strcmp(pat, name) || cfsm_wildcard_match(pat, name)) return 1;
     }
     return 0;
 }
 
+#ifndef __linux__
+static int read_net_bytes(const char *wanted, uint64_t *rx, uint64_t *tx) {
+    cfsm_net_t n;
+    if (cfsm_read_net(wanted, include_iface, &n) != 0) return -1;
+    *rx = n.rx; *tx = n.tx;
+    return 0;
+}
+#else
 static int read_net_bytes(const char *wanted, uint64_t *rx, uint64_t *tx) {
     FILE *f = fopen("/proc/net/dev", "rb");
     if (!f) return -1;
@@ -1645,7 +1604,15 @@ static int read_net_bytes(const char *wanted, uint64_t *rx, uint64_t *tx) {
     *rx = r; *tx = t;
     return 0;
 }
+#endif
 
+#ifndef __linux__
+static void read_cpu_times(uint64_t *total, uint64_t *idle) {
+    cfsm_cpu_t c;
+    cfsm_read_cpu(&c);
+    *total = c.total; *idle = c.idle;
+}
+#else
 static void read_cpu_times(uint64_t *total, uint64_t *idle) {
     *total = *idle = 0;
     FILE *f = fopen("/proc/stat", "rb");
@@ -1668,6 +1635,7 @@ static void read_cpu_times(uint64_t *total, uint64_t *idle) {
     }
     fclose(f);
 }
+#endif
 
 static void sample_cpu(agent_t *a) {
     uint64_t total, idle;
@@ -1688,6 +1656,9 @@ static void sample_cpu(agent_t *a) {
     a->prev_cpu_total = total; a->prev_cpu_idle = idle;
 }
 
+#ifndef __linux__
+static long long boot_time_ms(void) { return cfsm_boot_time_ms(); }
+#else
 static long long boot_time_ms(void) {
     FILE *f = fopen("/proc/stat", "rb");
     if (f) {
@@ -1703,17 +1674,21 @@ static long long boot_time_ms(void) {
     f = fopen("/proc/uptime", "rb");
     if (f) {
         double up = 0;
-        fscanf(f, "%lf", &up);
+        int scanned = fscanf(f, "%lf", &up);
+        (void)scanned;
         fclose(f);
         if (up > 0) {
-            struct timespec ts;
-            clock_gettime(CLOCK_REALTIME, &ts);
-            return ((long long)ts.tv_sec * 1000) - (long long)(up * 1000);
+            return cfsm_wall_ms() - (long long)(up * 1000);
         }
     }
     return 0;
 }
+#endif
 
+#ifndef __linux__
+static int count_procs(void) { return 0; }
+static int count_conn(const char *name) { (void)name; return 0; }
+#else
 static int count_procs(void) {
     DIR *d = opendir("/proc");
     if (!d) return 0;
@@ -1754,7 +1729,22 @@ static int count_conn(const char *name) {
     fclose(f);
     return n;
 }
+#endif
 
+#ifndef __linux__
+static void collect_disk_usage(basic_t *b) {
+    cfsm_disk_t d;
+    cfsm_read_disk(&d);
+    b->disk_total = d.total;
+    b->disk_used = d.used;
+    b->disk_device_count = d.count > MAX_DISK_DEVICES ? MAX_DISK_DEVICES : d.count;
+    for (int i = 0; i < b->disk_device_count; i++) {
+        b->disk_major[i] = d.major[i];
+        b->disk_minor[i] = d.minor[i];
+    }
+    xstrlcpy(b->disk_fingerprint, d.fingerprint, sizeof(b->disk_fingerprint));
+}
+#else
 static void unescape_mount_point(char *s) {
     static const char from[4][5] = { "\\040", "\\011", "\\012", "\\134" };
     static const char to[4] = { ' ', '\t', '\n', '\\' };
@@ -1930,7 +1920,28 @@ static void collect_disk_usage(basic_t *b) {
     b->disk_total = total_kb / 1024;
     b->disk_used = used_kb / 1024;
 }
+#endif
 
+#ifndef __linux__
+static void collect_basic(basic_t *b) {
+    cfsm_system_t s;
+    memset(b, 0, sizeof(*b));
+    cfsm_read_system(&s);
+    read_meminfo(&b->mem_total, &b->mem_used, &b->swap_total, &b->swap_used);
+    b->boot_time_ms = s.boot_time_ms;
+    xstrlcpy(b->loadavg, s.loadavg, sizeof(b->loadavg));
+    xstrlcpy(b->os, s.os, sizeof(b->os));
+    xstrlcpy(b->arch, s.arch, sizeof(b->arch));
+    xstrlcpy(b->kernel, s.kernel, sizeof(b->kernel));
+    xstrlcpy(b->cpu_info, s.cpu_info, sizeof(b->cpu_info));
+    b->cores = s.cores > 0 ? s.cores : 1;
+    b->processes = s.processes;
+    b->tcp_conn = s.tcp_conn;
+    b->udp_conn = s.udp_conn;
+    collect_disk_usage(b);
+    collect_gpu(b->gpu_info, sizeof(b->gpu_info));
+}
+#else
 static void collect_basic(basic_t *b) {
     memset(b, 0, sizeof(*b));
     read_meminfo(&b->mem_total, &b->mem_used, &b->swap_total, &b->swap_used);
@@ -1939,7 +1950,8 @@ static void collect_basic(basic_t *b) {
     FILE *f = fopen("/proc/loadavg", "rb");
     if (f) {
         float a = 0, c = 0, d = 0;
-        fscanf(f, "%f %f %f", &a, &c, &d);
+        int scanned = fscanf(f, "%f %f %f", &a, &c, &d);
+        (void)scanned;
         fclose(f);
         snprintf(b->loadavg, sizeof(b->loadavg), "%.2f %.2f %.2f", a, c, d);
     } else xstrlcpy(b->loadavg, "0 0 0", sizeof(b->loadavg));
@@ -1997,6 +2009,7 @@ static void collect_basic(basic_t *b) {
     collect_disk_usage(b);
     collect_gpu(b->gpu_info, sizeof(b->gpu_info));
 }
+#endif
 
 static void refresh_memory(basic_t *b) {
     read_meminfo(&b->mem_total, &b->mem_used, &b->swap_total, &b->swap_used);
@@ -2015,6 +2028,20 @@ static int disk_target_device(const basic_t *b, unsigned int major, unsigned int
     return 0;
 }
 
+#ifndef __linux__
+static disk_io_t read_disk_io(const basic_t *b) {
+    (void)b;
+    cfsm_disk_io_t src = cfsm_read_disk_io(NULL);
+    disk_io_t d;
+    memset(&d, 0, sizeof(d));
+    d.read_bytes = src.read_bytes; d.write_bytes = src.write_bytes;
+    d.read_ops = src.read_ops; d.write_ops = src.write_ops;
+    d.read_ms = src.read_ms; d.write_ms = src.write_ms; d.io_ticks = src.io_ticks;
+    d.devices = src.devices;
+    xstrlcpy(d.fingerprint, src.fingerprint, sizeof(d.fingerprint));
+    return d;
+}
+#else
 static disk_io_t read_disk_io(const basic_t *b) {
     disk_io_t d;
     memset(&d, 0, sizeof(d));
@@ -2055,6 +2082,7 @@ static disk_io_t read_disk_io(const basic_t *b) {
     d.devices = nid;
     return d;
 }
+#endif
 
 static void store_disk_baseline(agent_t *a, long long now, const disk_io_t *d) {
     a->prev_disk_ms = now;
@@ -2134,7 +2162,7 @@ static void write_traffic(const char *path, const traffic_t *st) {
     xstrlcpy(dir, path, sizeof(dir));
     char *slash = strrchr(dir, '/');
     if (slash) *slash = '\0';
-    if (*dir) mkdir_p(dir);
+    if (*dir) cfsm_mkdir_p(dir);
     char tmp[600];
     snprintf(tmp, sizeof(tmp), "%s.tmp", path);
     FILE *f = fopen(tmp, "wb");
@@ -2142,14 +2170,14 @@ static void write_traffic(const char *path, const traffic_t *st) {
     fprintf(f, "RX_PREV=%" PRIu64 "\nTX_PREV=%" PRIu64 "\nRX_PERIOD=%" PRIu64 "\nTX_PERIOD=%" PRIu64 "\nLAST_CHECK=%" PRIu64 "\nPERIOD_START=%" PRIu64 "\nINTERFACE=%s\n",
             st->rx_prev, st->tx_prev, st->rx_period, st->tx_period, st->last_check, st->period_start, st->iface);
     fclose(f);
-    chmod(tmp, 0600);
+    cfsm_chmod_private(tmp);
     rename(tmp, path);
 }
 
 static time_t period_start_ts(time_t t, int reset_day) {
     if (reset_day == 0) return 0;
     struct tm tm;
-    localtime_r(&t, &tm);
+    cfsm_localtime_r(&t, &tm);
     if (reset_day < 1 || reset_day > 31) return t;
     struct tm reset = tm;
     reset.tm_mday = reset_day;
@@ -2239,25 +2267,27 @@ static int tcp_connect_ms(const char *target, int default_port, int timeout_ms, 
     hints.ai_socktype = SOCK_STREAM;
     if (getaddrinfo(host, portstr, &hints, &res) != 0) return -1;
     long long started = now_ms();
-    int fd = -1;
+    cfsm_fd_t fd = -1;
     for (struct addrinfo *cur = res; cur; cur = cur->ai_next) {
         fd = socket(cur->ai_family, cur->ai_socktype, cur->ai_protocol);
         if (fd < 0) continue;
-        int flags = fcntl(fd, F_GETFL, 0);
-        fcntl(fd, F_SETFL, flags | O_NONBLOCK);
-        if (connect(fd, cur->ai_addr, cur->ai_addrlen) == 0) break;
-        if (errno != EINPROGRESS && errno != EALREADY) { close(fd); fd = -1; continue; }
-        struct pollfd pfd = { fd, POLLOUT, 0 };
-        int rc = poll(&pfd, 1, timeout_ms);
-        if (rc <= 0) { close(fd); fd = -1; continue; }
+        cfsm_set_nonblock(fd);
+        if (connect((cfsm_socket_t)fd, cur->ai_addr, cur->ai_addrlen) == 0) break;
+        if (!cfsm_sock_in_progress()) { cfsm_sock_close(fd); fd = -1; continue; }
+        cfsm_pollfd_t pfd;
+        pfd.fd = (cfsm_poll_fd_t)fd;
+        pfd.events = POLLOUT;
+        pfd.revents = 0;
+        int rc = cfsm_poll(&pfd, 1, timeout_ms);
+        if (rc <= 0) { cfsm_sock_close(fd); fd = -1; continue; }
         int err = 0; socklen_t len = sizeof(err);
-        getsockopt(fd, SOL_SOCKET, SO_ERROR, &err, &len);
+        getsockopt((cfsm_socket_t)fd, SOL_SOCKET, SO_ERROR, (char *)&err, &len);
         if (!err) break;
-        close(fd); fd = -1;
+        cfsm_sock_close(fd); fd = -1;
     }
     freeaddrinfo(res);
     if (fd < 0) return -1;
-    close(fd);
+    cfsm_sock_close(fd);
     int ms = (int)(now_ms() - started);
     if (ms < 1) ms = 1;
     *rtt = ms;
@@ -2271,9 +2301,7 @@ static int tcp_connect_ms(const char *target, int default_port, int timeout_ms, 
 static const unsigned char ICMP_TAG[8] = { 'c', 'f', 's', 'm', 'i', 'c', 'm', 'p' };
 
 static long long mono_ms(void) {
-    struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    return (long long)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+    return cfsm_mono_ms();
 }
 
 static uint16_t icmp4_checksum(const unsigned char *p, size_t n) {
@@ -2284,6 +2312,7 @@ static uint16_t icmp4_checksum(const unsigned char *p, size_t n) {
     return (uint16_t)~sum;
 }
 
+#ifndef _WIN32
 static int icmp_echo_ms(const char *target, int timeout_ms, int *rtt) {
     char host[256];
     int port = 80;
@@ -2354,6 +2383,12 @@ static int icmp_echo_ms(const char *target, int timeout_ms, int *rtt) {
     freeaddrinfo(res);
     return result;
 }
+#else
+static int icmp_echo_ms(const char *target, int timeout_ms, int *rtt) {
+    (void)target; (void)timeout_ms; (void)rtt;
+    return -1;
+}
+#endif
 
 static void add_probe(probe_hist_t *h, long long now, const char *target, int rtt, int ok) {
     if (!target || !*target) { h->count = 0; h->target[0] = '\0'; return; }
@@ -3433,8 +3468,11 @@ static int wss_connect(agent_t *a) {
     while (!hello && now_ms() < deadline) {
         if (wss_read_frames(a, &hello) < 0) break;
         if (!hello) {
-            struct pollfd pfd = { a->wss.conn.fd_out, POLLIN, 0 };
-            poll(&pfd, 1, 100);
+            cfsm_pollfd_t pfd;
+            pfd.fd = (cfsm_poll_fd_t)a->wss.conn.fd_out;
+            pfd.events = POLLIN;
+            pfd.revents = 0;
+            cfsm_poll(&pfd, 1, 100);
         }
     }
     if (!hello) { wss_close(a); return -1; }
@@ -3534,28 +3572,38 @@ static void tick(agent_t *a, long long now) {
     apply_report_result(a, ok, 0, now);
 }
 
-static int run_agent(const char *instance, const char *config_path, int debug, const char *version) {
+static int run_agent(const char *instance, const char *config_path, const char *traffic_path,
+                     int debug, const char *version) {
     g_debug = debug;
     signal(SIGINT, on_signal);
     signal(SIGTERM, on_signal);
+#ifndef _WIN32
     signal(SIGPIPE, SIG_IGN);
+#else
+    SetConsoleCtrlHandler(NULL, TRUE);
+#endif
+    if (cfsm_net_init() != 0) {
+        log_warn("network initialization failed");
+        return 1;
+    }
 
     paths_t paths;
-    build_paths(&paths, instance, config_path);
-    int lock = acquire_lock(&paths);
+    build_paths(&paths, instance, config_path, traffic_path);
+    intptr_t lock = cfsm_lock_acquire(paths.lock_file);
     if (lock < 0) {
         log_warn("another instance is already running (%s)", paths.lock_file);
+        cfsm_net_cleanup();
         return 1;
     }
     agent_t *a = calloc(1, sizeof(agent_t));
-    if (!a) { close(lock); return 1; }
+    if (!a) { cfsm_lock_release(lock); cfsm_net_cleanup(); return 1; }
     a->paths = paths;
     a->version = version ? version : AGENT_VERSION;
     a->wss.dynamic_interval_ms = DEFAULT_WSS_REPORT_INTERVAL * 1000;
     a->wss.conn.fd_in = a->wss.conn.fd_out = -1;
     if (read_config(paths.config_file, &a->cfg) != 0 || !*a->cfg.secret || !*a->cfg.worker_url) {
         log_warn("config missing SECRET or WORKER_URL: %s", paths.config_file);
-        free(a); close(lock);
+        free(a); cfsm_lock_release(lock); cfsm_net_cleanup();
         return 1;
     }
     uint64_t rx = 0, tx = 0;
@@ -3570,11 +3618,11 @@ static int run_agent(const char *instance, const char *config_path, int debug, c
     while (!g_stop && !a->discovery_failed) {
         long long now = now_ms();
         manage_wss(a, now);
-        struct pollfd pfd;
+        cfsm_pollfd_t pfd;
         int nfds = 0;
         int timeout = 1000;
         if (a->wss.connected && a->wss.conn.fd_out >= 0) {
-            pfd.fd = a->wss.conn.fd_out;
+            pfd.fd = (cfsm_poll_fd_t)a->wss.conn.fd_out;
             pfd.events = POLLIN;
             pfd.revents = 0;
             nfds = 1;
@@ -3590,7 +3638,7 @@ static int run_agent(const char *instance, const char *config_path, int debug, c
                 if (timeout < 10) timeout = 10;
             }
         }
-        int rc = poll(nfds ? &pfd : NULL, (nfds_t)nfds, timeout);
+        int rc = cfsm_poll(nfds ? &pfd : NULL, nfds, timeout);
         if (rc < 0 && errno == EINTR) continue;
         if (rc > 0 && (pfd.revents & (POLLIN | POLLHUP | POLLERR))) {
             wss_pump(a);
@@ -3603,7 +3651,8 @@ static int run_agent(const char *instance, const char *config_path, int debug, c
     if (*a->pending_id) write_config(paths.config_file, &a->cfg);
     log_info("cfsm-agent-c stopped");
     free(a);
-    close(lock);
+    cfsm_lock_release(lock);
+    cfsm_net_cleanup();
     return 0;
 }
 
@@ -3641,155 +3690,42 @@ static const char *flag_get(flag_t *flags, int n, const char *key) {
     return NULL;
 }
 
-static void self_exe(char *out, size_t n) {
-    ssize_t len = readlink("/proc/self/exe", out, n - 1);
-    if (len > 0) out[len] = '\0';
-    else xstrlcpy(out, "/usr/local/bin/cf-probe", n);
-}
-
-static int copy_file(const char *src, const char *dst) {
-    FILE *in = fopen(src, "rb");
-    if (!in) return -1;
-    mkdir_parent(dst);
-    char tmp[600];
-    snprintf(tmp, sizeof(tmp), "%s.tmp", dst);
-    FILE *out = fopen(tmp, "wb");
-    if (!out) { fclose(in); return -1; }
-    char buf[16384];
-    size_t n;
-    while ((n = fread(buf, 1, sizeof(buf), in)) > 0) fwrite(buf, 1, n, out);
-    fclose(in); fclose(out);
-    chmod(tmp, 0755);
-    return rename(tmp, dst);
-}
-
-static int cmd_install(int argc, char **argv, const char *instance) {
-    flag_t flags[64];
-    int n = parse_flags(argc, argv, 2, flags, 64);
-    paths_t paths;
-    build_paths(&paths, instance, NULL);
-    cfg_t cfg;
-    if (read_config(paths.config_file, &cfg) != 0) config_defaults(&cfg);
-#define APPLY(k, field) do { const char *v = flag_get(flags, n, k); if (v) xstrlcpy(field, v, sizeof(field)); } while (0)
-#define APPLY_INT(k, field) do { const char *v = flag_get(flags, n, k); if (v) field = parse_int(v, field); } while (0)
-    APPLY("id", cfg.server_id);
-    APPLY("secret", cfg.secret);
-    APPLY("url", cfg.worker_url);
-    APPLY("name", cfg.name);
-    APPLY_INT("interval", cfg.report_interval);
-    APPLY_INT("report_interval", cfg.report_interval);
-    APPLY_INT("collect_interval", cfg.collect_interval);
-    APPLY_INT("collect", cfg.collect_interval);
-    APPLY("ct", cfg.ct); APPLY("cu", cfg.cu); APPLY("cm", cfg.cm); APPLY("bd", cfg.bd);
-    for (int i = 0; i < MAX_NODES; i++) {
-        char key[16];
-        snprintf(key, sizeof(key), "node_%d", i + 1);
-        APPLY(key, cfg.node[i]);
-    }
-    APPLY("interface", cfg.iface); APPLY("iface", cfg.iface); APPLY("interfaces", cfg.iface);
-    APPLY_INT("reset_day", cfg.reset_day);
-    APPLY("connection_mode", cfg.mode);
-    APPLY("ping_mode", cfg.ping_mode);
-    APPLY("ua", cfg.ua);
-    const char *au = flag_get(flags, n, "auto_update");
-    if (au) cfg.auto_update = !strcmp(au, "0") ? 0 : 1;
-#undef APPLY
-#undef APPLY_INT
-    normalize_config(&cfg);
-    if (write_config(paths.config_file, &cfg) != 0) {
-        log_warn("failed to write %s", paths.config_file);
-        return 1;
-    }
-    char exe[512];
-    self_exe(exe, sizeof(exe));
-    if (copy_file(exe, paths.binary_file) != 0) {
-        log_warn("failed to copy binary to %s", paths.binary_file);
-        return 1;
-    }
-    char unit[2048];
-    snprintf(unit, sizeof(unit),
-        "[Unit]\nDescription=cfsm-agent-c\nAfter=network-online.target\nWants=network-online.target\n"
-        "[Service]\nType=simple\nExecStart=%s run -config=%s\nRestart=always\nRestartSec=5\n"
-        "[Install]\nWantedBy=multi-user.target\n", paths.binary_file, paths.config_file);
-    mkdir_parent(paths.service_file);
-    FILE *f = fopen(paths.service_file, "wb");
-    if (!f) {
-        log_warn("failed to write %s", paths.service_file);
-        return 1;
-    }
-    fwrite(unit, 1, strlen(unit), f);
-    fclose(f);
-    if (access("/bin/systemctl", X_OK) == 0) {
-        char cmd[1024];
-        snprintf(cmd, sizeof(cmd), "systemctl daemon-reload >/dev/null 2>&1; systemctl enable --now %s.service >/dev/null 2>&1", paths.service);
-        system(cmd);
-    }
-    log_info("installed config=%s binary=%s service=%s", paths.config_file, paths.binary_file, paths.service_file);
-    return 0;
-}
-
-static int cmd_uninstall(const char *instance) {
-    paths_t paths;
-    build_paths(&paths, instance, NULL);
-    if (access("/bin/systemctl", X_OK) == 0) {
-        char cmd[1024];
-        snprintf(cmd, sizeof(cmd), "systemctl disable --now %s.service >/dev/null 2>&1", paths.service);
-        system(cmd);
-    }
-    unlink(paths.service_file);
-    unlink(paths.binary_file);
-    unlink(paths.config_file);
-    unlink(paths.traffic_file);
-    rmdir(paths.config_dir);
-    log_info("uninstalled %s", paths.service);
-    return 0;
-}
-
 static void print_help(void) {
-    printf("cfsm-agent-c %s - lightweight Linux agent\n\n", AGENT_VERSION);
+    printf("cfsm-agent-c %s - lightweight cross-platform agent (run only)\n\n", AGENT_VERSION);
     printf("Usage:\n");
-    printf("  cf-probe run [-config=PATH] [-instance=NAME] [-debug=0|1]\n");
-    printf("  cf-probe install -id=ID -secret=SECRET -url=URL [options]\n");
-    printf("  cf-probe uninstall [-instance=NAME]\n");
+    printf("  cf-probe [run] [-config=PATH] [-traffic=PATH] [-instance=NAME] [-debug=0|1]\n");
     printf("  cf-probe version\n\n");
-    printf("Install options: -name -interval -collect_interval -ct -cu -cm -bd -node_1..4\n");
-    printf("  -interface -reset_day -connection_mode=auto|http -ping_mode=tcp|icmp -ua -auto_update\n");
+    printf("Installation is handled by install.sh / install.ps1 / install.cmd.\n");
+    printf("Environment: CFSM_CONFIG_DIR, CFSM_CONFIG_FILE, CFSM_CA_FILE, CFSM_INSECURE_TLS (POSIX only), CF_PROBE_DEBUG=1\n");
 }
 
 int main(int argc, char **argv) {
-    const char *cmd = argc > 1 ? argv[1] : "install";
     const char *version = AGENT_VERSION;
-    if (!strcmp(cmd, "version") || !strcmp(cmd, "-v") || !strcmp(cmd, "--version")) {
-        printf("cfsm-agent-c %s\n", version);
-        return 0;
+    if (argc > 1) {
+        const char *cmd = argv[1];
+        if (!strcmp(cmd, "version") || !strcmp(cmd, "-v") || !strcmp(cmd, "--version")) {
+            printf("cfsm-agent-c %s\n", version);
+            return 0;
+        }
+        if (!strcmp(cmd, "help") || !strcmp(cmd, "-h") || !strcmp(cmd, "--help")) {
+            print_help();
+            return 0;
+        }
+        if (!strcmp(cmd, "install") || !strcmp(cmd, "uninstall") || !strcmp(cmd, "upgrade-apply")) {
+            log_warn("install/uninstall are handled by the platform install script, not by this binary");
+            return 1;
+        }
     }
-    if (!strcmp(cmd, "help") || !strcmp(cmd, "-h") || !strcmp(cmd, "--help")) {
-        print_help();
-        return 0;
-    }
+
     flag_t runflags[32];
-    int nf = 0;
-    const char *config_path = NULL, *instance = NULL;
+    int start = (argc > 1 && (!strcmp(argv[1], "run") || !strcmp(argv[1], "start-foreground"))) ? 2 : 1;
+    int nf = parse_flags(argc, argv, start, runflags, 32);
+    const char *config_path = flag_get(runflags, nf, "config");
+    const char *traffic_path = flag_get(runflags, nf, "traffic");
+    const char *instance = flag_get(runflags, nf, "instance");
+    if (!config_path) config_path = getenv("CFSM_CONFIG_FILE");
     int debug = getenv("CF_PROBE_DEBUG") && !strcmp(getenv("CF_PROBE_DEBUG"), "1");
-    if (!strcmp(cmd, "run") || !strcmp(cmd, "start-foreground")) {
-        nf = parse_flags(argc, argv, 2, runflags, 32);
-        config_path = flag_get(runflags, nf, "config");
-        instance = flag_get(runflags, nf, "instance");
-        const char *d = flag_get(runflags, nf, "debug");
-        if (d) debug = atoi(d);
-        return run_agent(instance, config_path, debug, version);
-    }
-    if (!strcmp(cmd, "uninstall") || !strcmp(cmd, "remove") || !strcmp(cmd, "delete") || !strcmp(cmd, "purge")) {
-        nf = parse_flags(argc, argv, 2, runflags, 32);
-        instance = flag_get(runflags, nf, "instance");
-        return cmd_uninstall(instance);
-    }
-    if (!strcmp(cmd, "install")) {
-        nf = parse_flags(argc, argv, 2, runflags, 32);
-        instance = flag_get(runflags, nf, "instance");
-        return cmd_install(argc, argv, instance);
-    }
-    log_warn("unknown command: %s", cmd);
-    print_help();
-    return 1;
+    const char *d = flag_get(runflags, nf, "debug");
+    if (d) debug = atoi(d);
+    return run_agent(instance, config_path, traffic_path, debug, version);
 }
