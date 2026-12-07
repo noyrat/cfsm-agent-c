@@ -646,15 +646,70 @@ static int header_has_token(const char *headers, const char *name, const char *t
     return 0;
 }
 
+static int cfsm_month_index(const char *s) {
+    static const char months[12][4] = {
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun",
+        "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"
+    };
+    for (int i = 0; i < 12; i++) {
+        int j = 0;
+        for (; j < 3; j++) {
+            if (tolower((unsigned char)s[j]) != months[i][j]) break;
+        }
+        if (j == 3) return i;
+    }
+    return -1;
+}
+
+static long long cfsm_tm_to_epoch_utc(const struct tm *t) {
+    int year = t->tm_year + 1900;
+    int mon = t->tm_mon + 1;
+    year -= mon <= 2;
+    int era = (year >= 0 ? year : year - 399) / 400;
+    unsigned yoe = (unsigned)(year - era * 400);
+    unsigned doy = (unsigned)((153 * (mon + (mon > 2 ? -3 : 9)) + 2) / 5 + t->tm_mday - 1);
+    unsigned doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    long long days = (long long)era * 146097 + (long long)doe - 719468;
+    return days * 86400LL + (long long)t->tm_hour * 3600 + (long long)t->tm_min * 60 + t->tm_sec;
+}
+
 static long long parse_http_date_ms(const char *raw) {
     if (!raw || !*raw) return 0;
     struct tm tm;
     memset(&tm, 0, sizeof(tm));
-    const char *p = strptime(raw, "%a, %d %b %Y %H:%M:%S GMT", &tm);
-    if (!p) p = strptime(raw, "%A, %d-%b-%y %H:%M:%S GMT", &tm);
-    if (!p) p = strptime(raw, "%a %b %e %H:%M:%S %Y", &tm);
-    if (!p) return 0;
-    return (long long)timegm(&tm) * 1000;
+    char wd[16], mon[8], zone[8];
+    int day = 0, year = 0, hh = 0, mm = 0, ss = 0, mi = -1;
+
+    /* RFC 1123: Sun, 06 Nov 1994 08:49:37 GMT */
+    if (sscanf(raw, "%15[^,], %d %7s %4d %d:%d:%d %7s",
+               wd, &day, mon, &year, &hh, &mm, &ss, zone) == 8) {
+        mi = cfsm_month_index(mon);
+    }
+    /* RFC 850: Sunday, 06-Nov-94 08:49:37 GMT */
+    if (mi < 0) {
+        day = year = hh = mm = ss = 0;
+        if (sscanf(raw, "%15[^,], %d-%7s-%d %d:%d:%d %7s",
+                   wd, &day, mon, &year, &hh, &mm, &ss, zone) == 8) {
+            mi = cfsm_month_index(mon);
+            if (mi >= 0) year += year >= 69 ? 1900 : 2000;
+        }
+    }
+    /* asctime: Sun Nov  6 08:49:37 1994 */
+    if (mi < 0) {
+        day = year = hh = mm = ss = 0;
+        if (sscanf(raw, "%15s %7s %d %d:%d:%d %4d",
+                   wd, mon, &day, &hh, &mm, &ss, &year) == 7) {
+            mi = cfsm_month_index(mon);
+        }
+    }
+    if (mi < 0 || day < 1 || day > 31 || year < 1970) return 0;
+    tm.tm_year = year - 1900;
+    tm.tm_mon = mi;
+    tm.tm_mday = day;
+    tm.tm_hour = hh;
+    tm.tm_min = mm;
+    tm.tm_sec = ss;
+    return cfsm_tm_to_epoch_utc(&tm) * 1000LL;
 }
 
 static void url_decode(const char *src, char *dst, size_t dstsz) {
@@ -795,7 +850,7 @@ static int conn_connect_tcp(const char *host, int port, int timeout_sec) {
     if (fd >= 0) {
         cfsm_set_blocking(fd);
         int one = 1;
-        setsockopt((cfsm_socket_t)fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+        setsockopt((cfsm_socket_t)fd, IPPROTO_TCP, TCP_NODELAY, (const char *)&one, sizeof(one));
     }
     return fd;
 }
@@ -1137,6 +1192,20 @@ static void dechunk_body(const char *input, char *out, size_t outsz) {
     out[o] = '\0';
 }
 
+static const char *cfsm_strcasestr(const char *h, const char *n) {
+    if (!h || !n) return NULL;
+    size_t len = strlen(n);
+    if (!len) return h;
+    for (; *h; h++) {
+        size_t i = 0;
+        for (; i < len; i++) {
+            if (!h[i] || tolower((unsigned char)h[i]) != tolower((unsigned char)n[i])) break;
+        }
+        if (i == len) return h;
+    }
+    return NULL;
+}
+
 static void parse_http_resp(buf_t *raw, http_resp_t *resp) {
     memset(resp, 0, sizeof(*resp));
     char *sep = strstr(raw->data, "\r\n\r\n");
@@ -1163,7 +1232,7 @@ static void parse_http_resp(buf_t *raw, http_resp_t *resp) {
     v = header_get(resp->headers, "Content-Length");
     resp->content_length = v ? parse_ll(v, -1) : -1;
     v = header_get(resp->headers, "Transfer-Encoding");
-    resp->chunked = v && strcasestr(v, "chunked") ? 1 : 0;
+    resp->chunked = v && cfsm_strcasestr(v, "chunked") ? 1 : 0;
     const char *body = sep + 4;
     size_t body_len = strlen(body);
     if (resp->content_length > 0 && (size_t)resp->content_length < body_len) body_len = (size_t)resp->content_length;

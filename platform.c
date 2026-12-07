@@ -22,6 +22,9 @@
 #include <sys/sysctl.h>
 #include <sys/statvfs.h>
 #include <sys/utsname.h>
+#if defined(__APPLE__) || defined(__FreeBSD__)
+#include <sys/mount.h>
+#endif
 #endif
 #if defined(__APPLE__)
 #include <mach/mach.h>
@@ -425,7 +428,7 @@ int cfsm_read_net(const char *wanted, cfsm_iface_match_fn match, cfsm_net_t *out
     for (ULONG i = 0; i < table->dwNumEntries; i++) {
         MIB_IFROW *row = &table->table[i];
         char name[256] = "";
-        WideCharToMultiByte(CP_ACP, 0, row->szName, -1, name, sizeof(name), NULL, NULL);
+        WideCharToMultiByte(CP_ACP, 0, row->wszName, -1, name, sizeof(name), NULL, NULL);
         if (match(name, wanted) == 0) continue;
         out->rx += row->dwInOctets;
         out->tx += row->dwOutOctets;

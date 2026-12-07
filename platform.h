@@ -9,6 +9,8 @@
 #endif
 #endif
 
+#include <errno.h>
+#include <inttypes.h>
 #include <stdarg.h>
 #include <stdbool.h>
 #include <stddef.h>
@@ -23,6 +25,7 @@
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #include <windows.h>
+#include <tlhelp32.h>
 
 #ifndef _SSIZE_T_DEFINED
 typedef intptr_t ssize_t;
@@ -40,6 +43,10 @@ typedef WSAPOLLFD cfsm_pollfd_t;
 #define POLLERR 0x0008
 #define POLLHUP 0x0010
 #define POLLNVAL 0x0020
+#endif
+
+#ifndef SHUT_WR
+#define SHUT_WR SD_SEND
 #endif
 
 #define CFSM_PATH_SEP '\\'
